@@ -139,6 +139,7 @@ def execute_ask(
                     max_concurrency=acquired.profile.max_concurrency,
                     browser_binary=acquired.profile.browser_binary,
                     extra_args=acquired.profile.extra_args,
+                    password_store=acquired.profile.password_store,
                     on_delta=delta_cb,
                 )
             )
@@ -194,6 +195,7 @@ def execute_status(
             max_concurrency=prof.max_concurrency,
             browser_binary=prof.browser_binary,
             extra_args=prof.extra_args,
+            password_store=prof.password_store,
         )
     )
     slots = active_slot_count(pdir, prof.max_concurrency)

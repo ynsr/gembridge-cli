@@ -20,6 +20,7 @@ def run_login(
     timeout_s: float = 600.0,
     browser_binary: str = "",
     extra_args: list[str] | None = None,
+    password_store: str = "basic",
     backend: GeminiBackend | None = None,
 ) -> bool:
     be = backend or PlaywrightBackend()
@@ -34,6 +35,7 @@ def run_login(
                     timeout_s=timeout_s,
                     browser_binary=browser_binary,
                     extra_args=extra_args,
+                    password_store=password_store,
                 )
             )
             ok = asyncio.run(
@@ -44,6 +46,7 @@ def run_login(
                     max_concurrency=max_concurrency,
                     browser_binary=browser_binary,
                     extra_args=extra_args,
+                    password_store=password_store,
                 )
             )
             if not ok:

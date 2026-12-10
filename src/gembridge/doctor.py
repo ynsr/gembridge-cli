@@ -169,6 +169,7 @@ def run_doctor(
                     max_concurrency=prof.max_concurrency,
                     browser_binary=prof.browser_binary,
                     extra_args=prof.extra_args,
+                    password_store=prof.password_store,
                 )
             )
             checks.append(

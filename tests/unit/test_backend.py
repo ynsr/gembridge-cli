@@ -190,30 +190,107 @@ def test_resolve_browser_binary_precedence_and_apparmor(monkeypatch):
     assert cdp_mod.resolve_browser_binary("", "") == "/usr/bin/google-chrome"
 
 
-def test_headed_login_wraps_launch_failure_as_browser_launch_failed(monkeypatch, tmp_path):
-    import sys
-    import types
+def test_chromium_args_password_store_toggle():
+    basic_args = build_chromium_args("socks5://localhost:20170", password_store="basic")
+    assert "--password-store=basic" in basic_args
+    auto_args = build_chromium_args("socks5://localhost:20170", password_store="auto")
+    assert "--password-store=basic" not in auto_args
 
+
+def test_launch_standalone_login_has_no_cdp_or_automation_flags(monkeypatch, tmp_path):
+    import gembridge.browser_cdp as cdp_mod
+
+    captured: dict[str, object] = {}
+
+    class _FakeProc:
+        pid = 12345
+
+        def wait(self, timeout: float | None = None) -> int:
+            captured["timeout"] = timeout
+            return 0
+
+    def _fake_popen(cmd: list[str], *, env: dict[str, str], **kwargs: object) -> _FakeProc:
+        captured["cmd"] = cmd
+        captured["tz"] = env.get("TZ")
+        return _FakeProc()
+
+    monkeypatch.setattr(cdp_mod.subprocess, "Popen", _fake_popen)
+    cdp_mod.launch_standalone_login(
+        tmp_path,
+        url="https://gemini.google.com/app",
+        proxy_url="socks5://localhost:20170",
+        timezone="America/New_York",
+        timeout_s=30.0,
+        browser_binary="/usr/bin/google-chrome",
+        password_store="auto",
+    )
+    cmd = captured["cmd"]
+    assert isinstance(cmd, list)
+    assert cmd[0] == "/usr/bin/google-chrome"
+    assert "--proxy-server=socks5://localhost:20170" in cmd
+    assert f"--user-data-dir={tmp_path}" in cmd
+    assert "https://gemini.google.com/app" in cmd
+    assert "--password-store=basic" not in cmd
+    assert not any(a.startswith("--remote-debugging-") for a in cmd)
+    assert "--enable-automation" not in cmd
+    assert captured["tz"] == "America/New_York"
+
+
+def test_launch_standalone_login_timeout_and_nonzero_exit(monkeypatch, tmp_path):
+    import subprocess
+
+    import gembridge.browser_cdp as cdp_mod
+
+    stopped: list[int] = []
+    monkeypatch.setattr(cdp_mod, "stop_browser_process", lambda pid: stopped.append(pid))
+
+    class _TimeoutProc:
+        pid = 777
+
+        def wait(self, timeout: float | None = None) -> int:
+            raise subprocess.TimeoutExpired(cmd=["chrome"], timeout=1.0)
+
+    monkeypatch.setattr(cdp_mod.subprocess, "Popen", lambda *a, **kw: _TimeoutProc())
+    with pytest.raises(GembridgeError) as exc_info:
+        cdp_mod.launch_standalone_login(
+            tmp_path,
+            url="https://gemini.google.com/app",
+            proxy_url="socks5://localhost:20170",
+            timezone="America/New_York",
+            timeout_s=1.0,
+            browser_binary="/usr/bin/google-chrome",
+        )
+    assert exc_info.value.code == "BROWSER_LAUNCH_FAILED"
+    assert stopped == [777]
+
+    class _CrashProc:
+        pid = 888
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 1
+
+    monkeypatch.setattr(cdp_mod.subprocess, "Popen", lambda *a, **kw: _CrashProc())
+    with pytest.raises(GembridgeError) as exc_info2:
+        cdp_mod.launch_standalone_login(
+            tmp_path,
+            url="https://gemini.google.com/app",
+            proxy_url="socks5://localhost:20170",
+            timezone="America/New_York",
+            timeout_s=5.0,
+            browser_binary="/usr/bin/google-chrome",
+        )
+    assert exc_info2.value.code == "BROWSER_LAUNCH_FAILED"
+    assert "code 1" in exc_info2.value.message
+
+
+def test_headed_login_wraps_launch_failure_as_browser_launch_failed(monkeypatch, tmp_path):
+    import gembridge.browser_cdp as cdp_mod
     from gembridge.backend import PlaywrightBackend
 
-    class _FakeChromium:
-        executable_path = "/fake/chrome"
+    def _boom(*args: object, **kwargs: object) -> object:
+        raise OSError("No usable sandbox!")
 
-        async def launch_persistent_context(self, *args: object, **kwargs: object) -> None:
-            raise RuntimeError("No usable sandbox!")
-
-    class _FakePW:
-        chromium = _FakeChromium()
-
-        async def __aenter__(self) -> _FakePW:
-            return self
-
-        async def __aexit__(self, *args: object) -> None:
-            return None
-
-    fake_mod = types.ModuleType("playwright.async_api")
-    fake_mod.async_playwright = lambda: _FakePW()  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "playwright.async_api", fake_mod)
+    monkeypatch.setattr(cdp_mod.subprocess, "Popen", _boom)
 
     be = PlaywrightBackend()
     with pytest.raises(GembridgeError) as exc_info:
@@ -223,6 +300,7 @@ def test_headed_login_wraps_launch_failure_as_browser_launch_failed(monkeypatch,
                 proxy_url="socks5://localhost:20170",
                 timezone="America/New_York",
                 timeout_s=5.0,
+                browser_binary="/fake/chrome",
             )
         )
     assert exc_info.value.code == "BROWSER_LAUNCH_FAILED"

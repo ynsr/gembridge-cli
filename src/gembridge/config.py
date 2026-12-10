@@ -17,6 +17,7 @@ from .errors import GembridgeError
 
 ProfileType = Literal["free", "paid"]
 TimezoneMode = Literal["strict", "auto"]
+PasswordStore = Literal["basic", "auto"]
 
 _PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
@@ -81,6 +82,7 @@ class ProfileConfig(pydantic.BaseModel):
     enabled: bool = True
     user_data_dir: str = ""
     browser_binary: str = ""
+    password_store: PasswordStore = "basic"
     extra_args: list[str] = []
 
     @pydantic.field_validator("max_concurrency")
@@ -176,11 +178,13 @@ def add_profile(
     max_concurrency: int = 3,
     user_data_dir_override: str = "",
     browser_binary: str = "",
+    password_store: PasswordStore = "basic",
     set_default: bool = False,
+    overwrite: bool = False,
 ) -> tuple[Config, Path]:
     validate_profile_name(name)
     cfg = load_config()
-    if name in cfg.profiles:
+    if name in cfg.profiles and not overwrite:
         raise GembridgeError(
             "CONFIG_ERROR",
             f"profile {name!r} already exists",
@@ -194,6 +198,7 @@ def add_profile(
         max_concurrency=max_concurrency,
         user_data_dir=user_data_dir_override,
         browser_binary=browser_binary,
+        password_store=password_store,
     )
     prof_dir = resolve_profile_dir(name, entry)
     prof_dir.mkdir(parents=True, exist_ok=True)

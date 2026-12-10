@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import os
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable
@@ -22,6 +21,7 @@ from .browser_cdp import (
 )
 from .browser_cdp import (
     ensure_cdp_browser,
+    launch_standalone_login,
     resolve_browser_binary,
     shutdown_idle_browser,
 )
@@ -64,19 +64,21 @@ class GeminiBackend(ABC):
         self, *, prompt: str, profile_dir: Path, proxy_url: str, timezone: str, model: str | None,
         chat_url: str | None, timeout_s: float, poll_interval_ms: int, settle_ms: int, headed: bool,
         max_concurrency: int, browser_binary: str = "", extra_args: list[str] | None = None,
-        on_delta: Callable[[str], None] | None = None,
+        password_store: str = "basic", on_delta: Callable[[str], None] | None = None,
     ) -> AskResponse: ...
 
     @abstractmethod
     async def probe_auth(
         self, *, profile_dir: Path, proxy_url: str, timezone: str, max_concurrency: int,
         browser_binary: str = "", extra_args: list[str] | None = None,
+        password_store: str = "basic",
     ) -> bool: ...
 
     @abstractmethod
     async def headed_login(
         self, *, profile_dir: Path, proxy_url: str, timezone: str, timeout_s: float,
         browser_binary: str = "", extra_args: list[str] | None = None,
+        password_store: str = "basic",
     ) -> None: ...
 
     @abstractmethod
@@ -111,7 +113,7 @@ class FakeBackend(GeminiBackend):
         self, *, prompt: str, profile_dir: Path, proxy_url: str, timezone: str, model: str | None,
         chat_url: str | None, timeout_s: float, poll_interval_ms: int, settle_ms: int, headed: bool,
         max_concurrency: int, browser_binary: str = "", extra_args: list[str] | None = None,
-        on_delta: Callable[[str], None] | None = None,
+        password_store: str = "basic", on_delta: Callable[[str], None] | None = None,
     ) -> AskResponse:
         self.calls.append({"prompt": prompt, "model": model, "proxy_url": proxy_url, "timezone": timezone})
         if self.fail_before_stream is not None:
@@ -130,12 +132,14 @@ class FakeBackend(GeminiBackend):
     async def probe_auth(
         self, *, profile_dir: Path, proxy_url: str, timezone: str, max_concurrency: int,
         browser_binary: str = "", extra_args: list[str] | None = None,
+        password_store: str = "basic",
     ) -> bool:
         return self.authenticated
 
     async def headed_login(
         self, *, profile_dir: Path, proxy_url: str, timezone: str, timeout_s: float,
         browser_binary: str = "", extra_args: list[str] | None = None,
+        password_store: str = "basic",
     ) -> None:
         return None
 
@@ -231,7 +235,7 @@ class PlaywrightBackend(GeminiBackend):
         self, *, prompt: str, profile_dir: Path, proxy_url: str, timezone: str, model: str | None,
         chat_url: str | None, timeout_s: float, poll_interval_ms: int, settle_ms: int, headed: bool,
         max_concurrency: int, browser_binary: str = "", extra_args: list[str] | None = None,
-        on_delta: Callable[[str], None] | None = None,
+        password_store: str = "basic", on_delta: Callable[[str], None] | None = None,
     ) -> AskResponse:
         from playwright.async_api import async_playwright
 
@@ -246,6 +250,7 @@ class PlaywrightBackend(GeminiBackend):
                 browser_binary=exe,
                 extra_args=extra_args,
                 max_concurrency=max_concurrency,
+                password_store=password_store,
             )
             browser = await p.chromium.connect_over_cdp(meta.ws_url)
             try:
@@ -314,6 +319,7 @@ class PlaywrightBackend(GeminiBackend):
     async def probe_auth(
         self, *, profile_dir: Path, proxy_url: str, timezone: str, max_concurrency: int,
         browser_binary: str = "", extra_args: list[str] | None = None,
+        password_store: str = "basic",
     ) -> bool:
         from playwright.async_api import async_playwright
 
@@ -328,6 +334,7 @@ class PlaywrightBackend(GeminiBackend):
                 browser_binary=exe,
                 extra_args=extra_args,
                 max_concurrency=max_concurrency,
+                password_store=password_store,
             )
             browser = await p.chromium.connect_over_cdp(meta.ws_url)
             try:
@@ -347,58 +354,22 @@ class PlaywrightBackend(GeminiBackend):
     async def headed_login(
         self, *, profile_dir: Path, proxy_url: str, timezone: str, timeout_s: float,
         browser_binary: str = "", extra_args: list[str] | None = None,
+        password_store: str = "basic",
     ) -> None:
-        from playwright.async_api import async_playwright
+        exe = resolve_browser_binary(browser_binary, "")
+        if not exe:
+            from playwright.async_api import async_playwright
 
-        patch_webrtc_preferences(profile_dir)
-        launch_kwargs: dict[str, Any] = {
-            "headless": False,
-            "chromium_sandbox": True,
-            "ignore_default_args": ["--enable-automation"],
-            "args": build_chromium_args(proxy_url, extra_args),
-            "env": {**os.environ, "TZ": timezone},
-        }
-        async with async_playwright() as p:
-            exe = resolve_browser_binary(browser_binary, p.chromium.executable_path)
-            if exe:
-                launch_kwargs["executable_path"] = exe
-            try:
-                ctx = await p.chromium.launch_persistent_context(str(profile_dir), **launch_kwargs)
-            except Exception as exc:
-                raise GembridgeError(
-                    "BROWSER_LAUNCH_FAILED",
-                    f"failed to launch login browser ({exe or 'playwright-chromium'}): {exc}",
-                    "install google-chrome or set browser_binary / GEMBRIDGE_BROWSER_BINARY",
-                ) from exc
-            await ctx.add_init_script(WEBRTC_DISABLE_INIT_SCRIPT)
-            tz_tasks: list[asyncio.Task[None]] = []
-
-            async def _apply_tz(pg: Any) -> None:
-                with contextlib.suppress(Exception):
-                    cdp = await ctx.new_cdp_session(pg)
-                    await cdp.send("Emulation.setTimezoneOverride", {"timezoneId": timezone})
-
-            def _on_page(pg: Any) -> None:
-                tz_tasks.append(asyncio.create_task(_apply_tz(pg)))
-
-            ctx.on("page", _on_page)
-            pages = list(ctx.pages) or [await ctx.new_page()]
-            for pg in pages:
-                await _apply_tz(pg)
-            await pages[0].goto(GEMINI_APP_URL, wait_until="domcontentloaded", timeout=30000)
-            try:
-                await asyncio.wait_for(
-                    ctx.wait_for_event("close", timeout=timeout_s * 1000),
-                    timeout=timeout_s,
-                )
-            except TimeoutError as exc:
-                raise GembridgeError(
-                    "BROWSER_LAUNCH_FAILED",
-                    "login browser stayed open past the timeout",
-                    "close the browser window after signing in",
-                ) from exc
-            finally:
-                for task in tz_tasks:
-                    task.cancel()
-                with contextlib.suppress(Exception):
-                    await ctx.close()
+            async with async_playwright() as p:
+                exe = resolve_browser_binary(browser_binary, p.chromium.executable_path)
+        await asyncio.to_thread(
+            launch_standalone_login,
+            profile_dir,
+            url=GEMINI_APP_URL,
+            proxy_url=proxy_url,
+            timezone=timezone,
+            timeout_s=timeout_s,
+            browser_binary=exe,
+            extra_args=extra_args,
+            password_store=password_store,
+        )

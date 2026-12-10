@@ -203,6 +203,7 @@ def login_cmd(
         timeout_s=timeout if timeout is not None else float(cfg.limits.login_timeout_s),
         browser_binary=prof.browser_binary,
         extra_args=prof.extra_args,
+        password_store=prof.password_store,
     )
     if as_json:
         print(json.dumps({"profile": name, "authenticated": True, "timezone": tz_res.active_tz}))

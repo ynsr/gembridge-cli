@@ -39,6 +39,8 @@ _SYSTEM_CHROMIUM_BINS = (
     "google-chrome-stable",
     "chromium",
     "chromium-browser",
+    "brave-browser",
+    "brave-browser-stable",
 )
 _APPARMOR_USERNS_PATH = Path("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
 
@@ -90,8 +92,10 @@ def build_chromium_args(
     proxy_url: str,
     extra_args: list[str] | None = None,
     remote_debugging_port: int | None = None,
+    password_store: str = "basic",
 ) -> list[str]:
-    args = [f"--proxy-server={proxy_url}", *BASE_LAUNCH_ARGS]
+    base = [a for a in BASE_LAUNCH_ARGS if password_store == "basic" or not a.startswith("--password-store=")]
+    args = [f"--proxy-server={proxy_url}", *base]
     if remote_debugging_port is not None:
         args.extend(["--remote-debugging-address=127.0.0.1", f"--remote-debugging-port={remote_debugging_port}"])
     if extra_args:
@@ -168,6 +172,7 @@ def spawn_cdp_browser(
     headed: bool,
     browser_binary: str,
     extra_args: list[str] | None,
+    password_store: str = "basic",
 ) -> BrowserMetadata:
     patch_webrtc_preferences(profile_dir)
     exe = browser_binary
@@ -181,7 +186,7 @@ def spawn_cdp_browser(
     with contextlib.suppress(OSError):
         devtools_file.unlink()
 
-    args = build_chromium_args(proxy_url, extra_args, remote_debugging_port=0)
+    args = build_chromium_args(proxy_url, extra_args, remote_debugging_port=0, password_store=password_store)
     if not headed:
         args.append("--headless=new")
     args.append(f"--user-data-dir={profile_dir}")
@@ -242,6 +247,7 @@ def ensure_cdp_browser(
     extra_args: list[str] | None,
     max_concurrency: int = 1,
     drain_timeout_s: float = 10.0,
+    password_store: str = "basic",
 ) -> BrowserMetadata:
     with browser_lock(profile_dir):
         meta = read_browser_metadata(profile_dir)
@@ -263,7 +269,69 @@ def ensure_cdp_browser(
             headed=headed,
             browser_binary=browser_binary,
             extra_args=extra_args,
+            password_store=password_store,
         )
+
+
+def launch_standalone_login(
+    profile_dir: Path,
+    *,
+    url: str,
+    proxy_url: str,
+    timezone: str,
+    timeout_s: float,
+    browser_binary: str,
+    extra_args: list[str] | None = None,
+    password_store: str = "basic",
+) -> None:
+    """Launch a standalone browser without Playwright/CDP flags so Google sign-in succeeds."""
+    patch_webrtc_preferences(profile_dir)
+    if not browser_binary:
+        raise GembridgeError(
+            "BROWSER_LAUNCH_FAILED",
+            "Chromium executable path is empty",
+            "install google-chrome or brave-browser, or set browser_binary / GEMBRIDGE_BROWSER_BINARY",
+        )
+    args = build_chromium_args(proxy_url, extra_args, remote_debugging_port=None, password_store=password_store)
+    args.extend([f"--user-data-dir={profile_dir}", url])
+    env = {**os.environ, "TZ": timezone}
+
+    stderr_tmp = tempfile.TemporaryFile()
+    try:
+        try:
+            proc = subprocess.Popen(
+                [browser_binary, *args],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=stderr_tmp,
+            )
+        except OSError as exc:
+            raise GembridgeError(
+                "BROWSER_LAUNCH_FAILED",
+                f"failed to launch login browser ({browser_binary}): {exc}",
+                "install google-chrome or brave-browser, or set browser_binary / GEMBRIDGE_BROWSER_BINARY",
+            ) from exc
+        try:
+            rc = proc.wait(timeout=timeout_s)
+        except subprocess.TimeoutExpired as exc:
+            stop_browser_process(proc.pid)
+            raise GembridgeError(
+                "BROWSER_LAUNCH_FAILED",
+                f"login window timed out after {timeout_s}s",
+                "close the browser window after signing in to complete login",
+            ) from exc
+        if rc != 0:
+            detail = _tail_stderr(stderr_tmp)
+            msg = f"login browser exited with code {rc}"
+            if detail:
+                msg = f"{msg}: {detail}"
+            raise GembridgeError(
+                "BROWSER_LAUNCH_FAILED",
+                msg,
+                "install google-chrome or brave-browser, or set browser_binary / GEMBRIDGE_BROWSER_BINARY",
+            )
+    finally:
+        stderr_tmp.close()
 
 
 def close_profile_browser(profile_dir: Path) -> None:
