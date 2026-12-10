@@ -1,0 +1,111 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+from typer.testing import CliRunner
+
+from gembridge import cli
+from gembridge.config import Config, ProfileConfig, save_config
+from gembridge.errors import GembridgeError
+from gembridge.timezone import TimezoneResult
+
+runner = CliRunner()
+
+
+def test_want_json_error_variants(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_stderr = MagicMock()
+    fake_stderr.isatty.return_value = True
+    monkeypatch.setattr(cli.sys, "stderr", fake_stderr)
+    monkeypatch.delenv("GEMBRIDGE_OUTPUT", raising=False)
+
+    monkeypatch.setattr(cli.sys, "argv", ["gembridge", "status"])
+    assert cli._want_json_error() is False
+
+    monkeypatch.setattr(cli.sys, "argv", ["gembridge", "status", "--json"])
+    assert cli._want_json_error() is True
+
+    monkeypatch.setattr(cli.sys, "argv", ["gembridge", "status", "-o", "json"])
+    assert cli._want_json_error() is True
+
+    monkeypatch.setattr(cli.sys, "argv", ["gembridge", "status", "--output=json"])
+    assert cli._want_json_error() is True
+
+    monkeypatch.setattr(cli.sys, "argv", ["gembridge", "status"])
+    monkeypatch.setenv("GEMBRIDGE_OUTPUT", "json")
+    assert cli._want_json_error() is True
+
+
+def test_main_handles_errors(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setattr(cli, "_want_json_error", lambda: True)
+    monkeypatch.delenv("GEMBRIDGE_QUIET", raising=False)
+
+    def raise_gembridge(*_args: object, **_kwargs: object) -> None:
+        raise GembridgeError("PROXY_DOWN", "proxy unreachable", "start proxy", exit_code=3)
+
+    monkeypatch.setattr(cli, "app", raise_gembridge)
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 3
+    err_payload = json.loads(capsys.readouterr().err)
+    assert err_payload["error"]["code"] == "PROXY_DOWN"
+
+    def raise_usage(*_args: object, **_kwargs: object) -> None:
+        raise cli.UsageError("bad flag")
+
+    monkeypatch.setattr(cli, "app", raise_usage)
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 2
+
+    def raise_unexpected(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(cli, "app", raise_unexpected)
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 1
+
+    def raise_kbd(*_args: object, **_kwargs: object) -> None:
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(cli, "app", raise_kbd)
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 130
+
+
+def test_doctor_text_output_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        cli,
+        "run_doctor",
+        lambda _cfg, refresh_timezone=False: (False, [{"name": "proxy", "ok": False, "detail": "unreachable"}]),
+    )
+    result = runner.invoke(cli.app, ["doctor"])
+    assert result.exit_code == 1
+    assert "status: missing" in result.stdout
+    assert "FAIL proxy: unreachable" in result.stdout
+
+
+def test_login_cmd_json_and_text(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    cfg = Config(profiles={"work": ProfileConfig(type="paid")}, default_profile="work")
+    save_config(cfg)
+    monkeypatch.setattr(cli, "verify_proxy_running", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        cli,
+        "verify_timezone",
+        lambda *_a, **_kw: TimezoneResult(
+            active_tz="UTC", detected_tz="UTC", expected_tz="UTC", source="cache", ip="1.2.3.4"
+        ),
+    )
+    monkeypatch.setattr(cli, "run_login", lambda *_a, **_kw: None)
+
+    res_json = runner.invoke(cli.app, ["login", "--profile", "work", "--json"])
+    assert res_json.exit_code == 0
+    assert json.loads(res_json.stdout)["authenticated"] is True
+
+    res_text = runner.invoke(cli.app, ["login", "--profile", "work"])
+    assert res_text.exit_code == 0
+    assert "Authenticated profile 'work'" in res_text.stdout
