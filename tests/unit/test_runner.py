@@ -1,0 +1,148 @@
+"""Unit tests for runner.py (execute_ask, execute_status, resolve_model)."""
+
+from __future__ import annotations
+
+import socket
+import threading
+
+import httpx
+import pytest
+
+from gembridge.backend import FakeBackend
+from gembridge.config import Config, ProfileConfig
+from gembridge.errors import EXIT_PARTIAL, GembridgeError
+from gembridge.locking import active_slot_count
+from gembridge.runner import execute_ask, execute_status, resolve_model
+
+
+def _start_socks5_ok():
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    port = srv.getsockname()[1]
+    stop = threading.Event()
+
+    def _run():
+        srv.settimeout(0.2)
+        while not stop.is_set():
+            try:
+                conn, _ = srv.accept()
+            except TimeoutError:
+                continue
+            with conn:
+                conn.recv(16)
+                conn.sendall(b"\x05\x00")
+        srv.close()
+
+    t = threading.Thread(target=_run, daemon=True)
+    t.start()
+    return port, t, stop
+
+
+def test_resolve_model_precedence_and_none():
+    prof_with = ProfileConfig(type="paid", default_model="Gemini 4 Neon")
+    prof_none = ProfileConfig(type="free", default_model=None)
+    assert resolve_model("Custom", prof_with, {"GEMBRIDGE_MODEL": "EnvModel"}) == "Custom"
+    assert resolve_model(None, prof_with, {"GEMBRIDGE_MODEL": "EnvModel"}) == "EnvModel"
+    assert resolve_model(None, prof_with, {}) == "Gemini 4 Neon"
+    assert resolve_model(None, prof_none, {}) is None
+
+
+def test_execute_ask_streams_and_promotes_partial_error_to_exit_4(monkeypatch, tmp_path):
+    monkeypatch.setenv("GEMBRIDGE_STATE_DIR", str(tmp_path / "state"))
+    port, t, stop = _start_socks5_ok()
+    try:
+        cfg = Config(
+            default_profile="free-1",
+            profiles={"free-1": ProfileConfig(type="free", user_data_dir=str(tmp_path / "p1"))},
+        )
+        cfg.proxy.url = f"socks5://127.0.0.1:{port}"
+        tz_t = httpx.MockTransport(
+            lambda req: httpx.Response(200, json={"ip": "1.2.3.4", "timezone": "America/New_York"})
+        )
+
+        fb_ok = FakeBackend(chunks=["A", "B"])
+        deltas: list[str] = []
+        starts: list[tuple[str | None, str, str, str | None]] = []
+        res = execute_ask(
+            cfg,
+            prompt_arg="hello",
+            cwd=tmp_path,
+            backend=fb_ok,
+            geoip_transport=tz_t,
+            on_start=lambda m, p, pt, rp: starts.append((m, p, pt, rp)),
+            on_delta=deltas.append,
+        )
+        assert deltas == ["A", "B"]
+        assert res.response == "AB"
+        assert res.profile == "free-1"
+        assert res.profile_type == "free"
+        assert res.repo_path == str(tmp_path.resolve())
+        assert starts == [(None, "free-1", "free", str(tmp_path.resolve()))]
+        assert fb_ok.calls[0]["model"] is None
+        assert active_slot_count(tmp_path / "p1", 3) == 0
+
+        # Review Focus #5: error AFTER >=1 delta -> exit 4
+        fb_partial = FakeBackend(
+            chunks=["partial-chunk"],
+            fail_after_chunks=GembridgeError("RESPONSE_TIMEOUT", "stalled", "retry"),
+        )
+        with pytest.raises(GembridgeError) as exc_partial:
+            execute_ask(
+                cfg,
+                prompt_arg="hello",
+                cwd=tmp_path,
+                backend=fb_partial,
+                geoip_transport=tz_t,
+                on_delta=lambda _: None,
+            )
+        assert exc_partial.value.exit_code == EXIT_PARTIAL
+        assert exc_partial.value.code == "PARTIAL_RESPONSE"
+        assert active_slot_count(tmp_path / "p1", 3) == 0
+
+        # Error BEFORE any delta -> preserve original exit code (1)
+        fb_early = FakeBackend(
+            chunks=["unused"],
+            fail_before_stream=GembridgeError("RESPONSE_TIMEOUT", "stalled", "retry"),
+        )
+        with pytest.raises(GembridgeError) as exc_early:
+            execute_ask(
+                cfg,
+                prompt_arg="hello",
+                cwd=tmp_path,
+                backend=fb_early,
+                geoip_transport=tz_t,
+                on_delta=lambda _: None,
+            )
+        assert exc_early.value.exit_code == 1
+        assert active_slot_count(tmp_path / "p1", 3) == 0
+    finally:
+        stop.set()
+        t.join(timeout=1.0)
+
+
+def test_execute_status_returns_profile_state(monkeypatch, tmp_path):
+    monkeypatch.setenv("GEMBRIDGE_STATE_DIR", str(tmp_path / "state"))
+    port, t, stop = _start_socks5_ok()
+    try:
+        cfg = Config(
+            default_profile="paid-1",
+            profiles={"paid-1": ProfileConfig(type="paid", max_concurrency=2, user_data_dir=str(tmp_path / "paid"))},
+        )
+        cfg.proxy.url = f"socks5://127.0.0.1:{port}"
+        tz_t = httpx.MockTransport(
+            lambda req: httpx.Response(200, json={"ip": "5.6.7.8", "timezone": "America/New_York"})
+        )
+        fb = FakeBackend(authenticated=True)
+        st = execute_status(cfg, backend=fb, geoip_transport=tz_t)
+        assert st.profile == "paid-1"
+        assert st.profile_type == "paid"
+        assert st.proxy_url == cfg.proxy.url
+        assert st.timezone == "America/New_York"
+        assert st.detected_timezone == "America/New_York"
+        assert st.authenticated is True
+        assert st.active_slots == 0
+        assert st.max_concurrency == 2
+    finally:
+        stop.set()
+        t.join(timeout=1.0)
