@@ -329,7 +329,9 @@ def main() -> None:
     """Console entrypoint with structured error handling."""
     typer.completion.completion_init()
     try:
-        app(standalone_mode=False)
+        rv = app(standalone_mode=False)
+        if isinstance(rv, int) and rv != 0:
+            raise SystemExit(rv)
     except (_ClickExit, typer.Exit) as exc:
         raise SystemExit(getattr(exc, "exit_code", 0)) from exc
     except NoArgsIsHelpError:

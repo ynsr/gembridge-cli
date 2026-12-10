@@ -42,3 +42,16 @@ def test_subprocess_version(tmp_path):
     p = subprocess.run([sys.executable, "-m", "gembridge", "--version"], capture_output=True, text=True, env=env)
     assert p.returncode == 0
     assert p.stdout.startswith("gembridge ")
+
+
+def test_subprocess_doctor_unhealthy_exits_one(tmp_path):
+    env = dict(os.environ, GEMBRIDGE_CONFIG_DIR=str(tmp_path), NO_COLOR="1", TERM="dumb")
+    p = subprocess.run(
+        [sys.executable, "-m", "gembridge", "doctor", "--json"],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert p.returncode == 1
+    data = json.loads(p.stdout)
+    assert data["status"] == "missing"
