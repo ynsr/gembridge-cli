@@ -25,30 +25,33 @@ def run_login(
     be = backend or PlaywrightBackend()
     with acquire_all_slots(profile_dir, max_concurrency, wait_s=10.0):
         be.close_profile_browser(profile_dir)
-        asyncio.run(
-            be.headed_login(
-                profile_dir=profile_dir,
-                proxy_url=proxy_url,
-                timezone=timezone,
-                timeout_s=timeout_s,
-                browser_binary=browser_binary,
-                extra_args=extra_args,
+        try:
+            asyncio.run(
+                be.headed_login(
+                    profile_dir=profile_dir,
+                    proxy_url=proxy_url,
+                    timezone=timezone,
+                    timeout_s=timeout_s,
+                    browser_binary=browser_binary,
+                    extra_args=extra_args,
+                )
             )
-        )
-        ok = asyncio.run(
-            be.probe_auth(
-                profile_dir=profile_dir,
-                proxy_url=proxy_url,
-                timezone=timezone,
-                max_concurrency=max_concurrency,
-                browser_binary=browser_binary,
-                extra_args=extra_args,
+            ok = asyncio.run(
+                be.probe_auth(
+                    profile_dir=profile_dir,
+                    proxy_url=proxy_url,
+                    timezone=timezone,
+                    max_concurrency=max_concurrency,
+                    browser_binary=browser_binary,
+                    extra_args=extra_args,
+                )
             )
-        )
-        if not ok:
-            raise GembridgeError(
-                "LOGIN_REQUIRED",
-                f"profile {profile_name!r} is still not authenticated after login",
-                f"run `gembridge login --profile {profile_name}` and sign in before closing the window",
-            )
-        return True
+            if not ok:
+                raise GembridgeError(
+                    "LOGIN_REQUIRED",
+                    f"profile {profile_name!r} is still not authenticated after login",
+                    f"run `gembridge login --profile {profile_name}` and sign in before closing the window",
+                )
+            return True
+        finally:
+            be.close_profile_browser(profile_dir)

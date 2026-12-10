@@ -198,13 +198,14 @@ class PlaywrightBackend(GeminiBackend):
         browser_binary: str,
         extra_args: list[str] | None,
     ) -> BrowserMetadata:
-        from playwright.sync_api import sync_playwright
-
         patch_webrtc_preferences(profile_dir)
         exe = browser_binary
         if not exe:
-            with sync_playwright() as p:
-                exe = p.chromium.executable_path
+            raise GembridgeError(
+                "BROWSER_LAUNCH_FAILED",
+                "Chromium executable path is empty",
+                "verify Playwright Chromium is installed (`playwright install chromium`)",
+            )
         args = build_chromium_args(proxy_url, extra_args, remote_debugging_port=0)
         if not headed:
             args.append("--headless=new")
@@ -348,16 +349,17 @@ class PlaywrightBackend(GeminiBackend):
     ) -> AskResponse:
         from playwright.async_api import async_playwright
 
-        meta = self._ensure_browser(
-            profile_dir,
-            proxy_url=proxy_url,
-            timezone=timezone,
-            headed=headed,
-            browser_binary=browser_binary,
-            extra_args=extra_args,
-        )
         page = None
         async with async_playwright() as p:
+            exe = browser_binary or p.chromium.executable_path
+            meta = self._ensure_browser(
+                profile_dir,
+                proxy_url=proxy_url,
+                timezone=timezone,
+                headed=headed,
+                browser_binary=exe,
+                extra_args=extra_args,
+            )
             browser = await p.chromium.connect_over_cdp(meta.ws_url)
             try:
                 page = await self._prepare_page(browser, timezone)
@@ -429,16 +431,17 @@ class PlaywrightBackend(GeminiBackend):
     ) -> bool:
         from playwright.async_api import async_playwright
 
-        meta = self._ensure_browser(
-            profile_dir,
-            proxy_url=proxy_url,
-            timezone=timezone,
-            headed=False,
-            browser_binary=browser_binary,
-            extra_args=extra_args,
-        )
         page = None
         async with async_playwright() as p:
+            exe = browser_binary or p.chromium.executable_path
+            meta = self._ensure_browser(
+                profile_dir,
+                proxy_url=proxy_url,
+                timezone=timezone,
+                headed=False,
+                browser_binary=exe,
+                extra_args=extra_args,
+            )
             browser = await p.chromium.connect_over_cdp(meta.ws_url)
             try:
                 page = await self._prepare_page(browser, timezone)

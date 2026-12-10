@@ -17,7 +17,7 @@ def test_login_succeeds_when_authenticated(tmp_path):
         backend=fb,
     )
     assert ok is True
-    assert fb.closed_browser_calls == 1
+    assert fb.closed_browser_calls == 2
 
 
 def test_login_raises_if_probe_still_unauthenticated(tmp_path):
@@ -34,3 +34,4 @@ def test_login_raises_if_probe_still_unauthenticated(tmp_path):
         )
     assert exc_info.value.code == "LOGIN_REQUIRED"
     assert exc_info.value.exit_code == 3
+    assert fb.closed_browser_calls == 2
