@@ -5,8 +5,10 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import shutil
 import signal
 import subprocess
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -30,6 +32,58 @@ BASE_LAUNCH_ARGS = [
     "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
     "--enforce-webrtc-ip-permission-check",
 ]
+
+
+_SYSTEM_CHROMIUM_BINS = (
+    "google-chrome",
+    "google-chrome-stable",
+    "chromium",
+    "chromium-browser",
+)
+_APPARMOR_USERNS_PATH = Path("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+
+
+def is_apparmor_userns_restricted() -> bool:
+    """Return True on Linux hosts where AppArmor blocks unprivileged user namespaces."""
+    try:
+        return _APPARMOR_USERNS_PATH.read_text(encoding="utf-8").strip() == "1"
+    except OSError:
+        return False
+
+
+def find_system_chromium() -> str:
+    """Locate a system-installed Chrome/Chromium binary (which typically has an AppArmor profile)."""
+    for name in _SYSTEM_CHROMIUM_BINS:
+        found = shutil.which(name)
+        if found:
+            return found
+    return ""
+
+
+def resolve_browser_binary(configured: str = "", playwright_executable: str = "") -> str:
+    """Resolve the Chromium binary to launch, preferring system Chrome under AppArmor userns restrictions."""
+    if configured:
+        return configured
+    env_bin = os.environ.get("GEMBRIDGE_BROWSER_BINARY", "").strip()
+    if env_bin:
+        return env_bin
+    if is_apparmor_userns_restricted():
+        sys_bin = find_system_chromium()
+        if sys_bin:
+            return sys_bin
+    if playwright_executable:
+        return playwright_executable
+    return find_system_chromium()
+
+
+def _tail_stderr(stderr_file: Any) -> str:
+    try:
+        stderr_file.flush()
+        stderr_file.seek(0)
+        lines = [ln.strip() for ln in stderr_file.read().decode("utf-8", errors="replace").splitlines() if ln.strip()]
+        return lines[-1][:300] if lines else ""
+    except Exception:
+        return ""
 
 
 def build_chromium_args(
@@ -133,31 +187,39 @@ def spawn_cdp_browser(
     args.append(f"--user-data-dir={profile_dir}")
     env = {**os.environ, "TZ": timezone}
 
-    proc = subprocess.Popen(
-        [exe, *args],
-        env=env,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
-    ws_url = ""
-    deadline = time.monotonic() + 15.0
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            raise GembridgeError(
-                "BROWSER_LAUNCH_FAILED",
-                f"Chromium exited immediately with code {proc.returncode}",
-                "check Chromium binary and profile permissions",
-            )
-        if devtools_file.exists():
-            lines = devtools_file.read_text(encoding="utf-8").splitlines()
-            if lines and lines[0].isdigit():
-                port = int(lines[0])
-                with contextlib.suppress(Exception):
-                    ws_url = probe_cdp_ws_url(port, timeout_s=1.0)
-                    if ws_url:
-                        break
-        time.sleep(0.1)
+    stderr_tmp = tempfile.TemporaryFile()
+    try:
+        proc = subprocess.Popen(
+            [exe, *args],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=stderr_tmp,
+            start_new_session=True,
+        )
+        ws_url = ""
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                detail = _tail_stderr(stderr_tmp)
+                msg = f"Chromium exited immediately with code {proc.returncode}"
+                if detail:
+                    msg = f"{msg}: {detail}"
+                raise GembridgeError(
+                    "BROWSER_LAUNCH_FAILED",
+                    msg,
+                    "install google-chrome or set browser_binary / GEMBRIDGE_BROWSER_BINARY",
+                )
+            if devtools_file.exists():
+                lines = devtools_file.read_text(encoding="utf-8").splitlines()
+                if lines and lines[0].isdigit():
+                    port = int(lines[0])
+                    with contextlib.suppress(Exception):
+                        ws_url = probe_cdp_ws_url(port, timeout_s=1.0)
+                        if ws_url:
+                            break
+            time.sleep(0.1)
+    finally:
+        stderr_tmp.close()
     if not ws_url:
         stop_browser_process(proc.pid)
         raise GembridgeError(

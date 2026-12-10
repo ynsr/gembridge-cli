@@ -11,6 +11,7 @@ from typing import Any
 import httpx
 
 from .backend import GeminiBackend, PlaywrightBackend
+from .browser_cdp import resolve_browser_binary
 from .config import Config, ProfileConfig, resolve_profile_dir
 from .errors import GembridgeError
 from .proxy import resolve_proxy_url, verify_proxy_running
@@ -52,18 +53,18 @@ def _find_playwright_chromium() -> str:
 
 
 def _check_chromium(picked: tuple[str, ProfileConfig] | None) -> dict[str, Any]:
-    if picked is not None and picked[1].browser_binary:
-        exe = picked[1].browser_binary
-        if Path(exe).is_file():
-            return {"name": "chromium", "ok": True, "detail": exe}
-        return {"name": "chromium", "ok": False, "detail": f"configured browser_binary not found: {exe}"}
-    exe = _find_playwright_chromium()
+    configured = picked[1].browser_binary if picked is not None else ""
+    if configured:
+        if Path(configured).is_file():
+            return {"name": "chromium", "ok": True, "detail": configured}
+        return {"name": "chromium", "ok": False, "detail": f"configured browser_binary not found: {configured}"}
+    exe = resolve_browser_binary("", _find_playwright_chromium())
     if exe and Path(exe).is_file():
         return {"name": "chromium", "ok": True, "detail": exe}
     return {
         "name": "chromium",
         "ok": False,
-        "detail": "Playwright Chromium binary not found (run `playwright install chromium`)",
+        "detail": "Chromium binary not found (install google-chrome or run `playwright install chromium`)",
     }
 
 

@@ -22,6 +22,7 @@ from .browser_cdp import (
 )
 from .browser_cdp import (
     ensure_cdp_browser,
+    resolve_browser_binary,
     shutdown_idle_browser,
 )
 from .browser_cdp import (
@@ -236,7 +237,7 @@ class PlaywrightBackend(GeminiBackend):
 
         page = None
         async with async_playwright() as p:
-            exe = browser_binary or p.chromium.executable_path
+            exe = resolve_browser_binary(browser_binary, p.chromium.executable_path)
             meta = ensure_cdp_browser(
                 profile_dir,
                 proxy_url=proxy_url,
@@ -318,7 +319,7 @@ class PlaywrightBackend(GeminiBackend):
 
         page = None
         async with async_playwright() as p:
-            exe = browser_binary or p.chromium.executable_path
+            exe = resolve_browser_binary(browser_binary, p.chromium.executable_path)
             meta = ensure_cdp_browser(
                 profile_dir,
                 proxy_url=proxy_url,
@@ -357,11 +358,18 @@ class PlaywrightBackend(GeminiBackend):
             "args": build_chromium_args(proxy_url, extra_args),
             "env": {**os.environ, "TZ": timezone},
         }
-        if browser_binary:
-            launch_kwargs["executable_path"] = browser_binary
-
         async with async_playwright() as p:
-            ctx = await p.chromium.launch_persistent_context(str(profile_dir), **launch_kwargs)
+            exe = resolve_browser_binary(browser_binary, p.chromium.executable_path)
+            if exe:
+                launch_kwargs["executable_path"] = exe
+            try:
+                ctx = await p.chromium.launch_persistent_context(str(profile_dir), **launch_kwargs)
+            except Exception as exc:
+                raise GembridgeError(
+                    "BROWSER_LAUNCH_FAILED",
+                    f"failed to launch login browser ({exe or 'playwright-chromium'}): {exc}",
+                    "install google-chrome or set browser_binary / GEMBRIDGE_BROWSER_BINARY",
+                ) from exc
             await ctx.add_init_script(WEBRTC_DISABLE_INIT_SCRIPT)
             tz_tasks: list[asyncio.Task[None]] = []
 

@@ -86,6 +86,7 @@ def test_doctor_fails_on_zero_profiles_bad_perms_and_missing_chromium(monkeypatc
     monkeypatch.setenv("GEMBRIDGE_CONFIG_DIR", str(tmp_path / "cfg"))
     monkeypatch.setenv("GEMBRIDGE_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.setattr(doctor_mod, "_find_playwright_chromium", lambda: "")
+    monkeypatch.setattr(doctor_mod, "resolve_browser_binary", lambda configured="", pw="": configured or pw)
 
     # Zero profiles -> must fail with profile check and missing chromium
     cfg_empty = Config(default_profile="", profiles={})

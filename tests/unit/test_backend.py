@@ -169,3 +169,61 @@ def test_probe_cdp_ws_url_bypasses_ambient_http_proxy(monkeypatch):
         srv.shutdown()
         srv.server_close()
         t.join(timeout=1.0)
+
+
+def test_resolve_browser_binary_precedence_and_apparmor(monkeypatch):
+    import gembridge.browser_cdp as cdp_mod
+
+    monkeypatch.delenv("GEMBRIDGE_BROWSER_BINARY", raising=False)
+    monkeypatch.setattr(cdp_mod, "is_apparmor_userns_restricted", lambda: True)
+    monkeypatch.setattr(cdp_mod, "find_system_chromium", lambda: "/usr/bin/google-chrome")
+
+    assert cdp_mod.resolve_browser_binary("/custom/chrome", "/pw/chrome") == "/custom/chrome"
+    monkeypatch.setenv("GEMBRIDGE_BROWSER_BINARY", "/env/chrome")
+    assert cdp_mod.resolve_browser_binary("", "/pw/chrome") == "/env/chrome"
+    monkeypatch.delenv("GEMBRIDGE_BROWSER_BINARY")
+    # Under AppArmor userns restriction, system Chrome is preferred over Playwright's Chromium
+    assert cdp_mod.resolve_browser_binary("", "/pw/chrome") == "/usr/bin/google-chrome"
+    # Without AppArmor restriction, Playwright's Chromium is used
+    monkeypatch.setattr(cdp_mod, "is_apparmor_userns_restricted", lambda: False)
+    assert cdp_mod.resolve_browser_binary("", "/pw/chrome") == "/pw/chrome"
+    assert cdp_mod.resolve_browser_binary("", "") == "/usr/bin/google-chrome"
+
+
+def test_headed_login_wraps_launch_failure_as_browser_launch_failed(monkeypatch, tmp_path):
+    import sys
+    import types
+
+    from gembridge.backend import PlaywrightBackend
+
+    class _FakeChromium:
+        executable_path = "/fake/chrome"
+
+        async def launch_persistent_context(self, *args: object, **kwargs: object) -> None:
+            raise RuntimeError("No usable sandbox!")
+
+    class _FakePW:
+        chromium = _FakeChromium()
+
+        async def __aenter__(self) -> _FakePW:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+    fake_mod = types.ModuleType("playwright.async_api")
+    fake_mod.async_playwright = lambda: _FakePW()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "playwright.async_api", fake_mod)
+
+    be = PlaywrightBackend()
+    with pytest.raises(GembridgeError) as exc_info:
+        asyncio.run(
+            be.headed_login(
+                profile_dir=tmp_path,
+                proxy_url="socks5://localhost:20170",
+                timezone="America/New_York",
+                timeout_s=5.0,
+            )
+        )
+    assert exc_info.value.code == "BROWSER_LAUNCH_FAILED"
+    assert "No usable sandbox!" in exc_info.value.message
