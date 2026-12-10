@@ -1,0 +1,221 @@
+"""browser_cdp.py: CDP Chromium process lifecycle, recycling, and idle shutdown."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import signal
+import subprocess
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+from .errors import GembridgeError
+from .locking import (
+    BrowserMetadata,
+    active_slot_count,
+    browser_lock,
+    clear_browser_metadata,
+    is_pid_alive,
+    read_browser_metadata,
+    write_browser_metadata,
+)
+
+BASE_LAUNCH_ARGS = [
+    "--password-store=basic",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+    "--enforce-webrtc-ip-permission-check",
+]
+
+
+def build_chromium_args(
+    proxy_url: str,
+    extra_args: list[str] | None = None,
+    remote_debugging_port: int | None = None,
+) -> list[str]:
+    args = [f"--proxy-server={proxy_url}", *BASE_LAUNCH_ARGS]
+    if remote_debugging_port is not None:
+        args.extend(["--remote-debugging-address=127.0.0.1", f"--remote-debugging-port={remote_debugging_port}"])
+    if extra_args:
+        args.extend(extra_args)
+    return args
+
+
+def patch_webrtc_preferences(profile_dir: Path) -> Path:
+    prefs_path = profile_dir / "Default" / "Preferences"
+    prefs_path.parent.mkdir(parents=True, exist_ok=True)
+    data: dict[str, Any] = {}
+    if prefs_path.exists():
+        with contextlib.suppress(OSError, ValueError):
+            loaded = json.loads(prefs_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+    raw_webrtc = data.get("webrtc")
+    webrtc: dict[str, Any] = raw_webrtc if isinstance(raw_webrtc, dict) else {}
+    webrtc["ip_handling_policy"] = "disable_non_proxied_udp"
+    webrtc["multiple_routes_enabled"] = False
+    webrtc["nonproxied_udp_enabled"] = False
+    data["webrtc"] = webrtc
+    prefs_path.write_text(json.dumps(data), encoding="utf-8")
+    return prefs_path
+
+
+def stop_browser_process(pid: int, *, term_timeout_s: float = 3.0, kill_timeout_s: float = 1.0) -> None:
+    """Terminate a browser process with SIGTERM, polling until exit and falling back to SIGKILL."""
+    with contextlib.suppress(ProcessLookupError, OSError):
+        os.kill(pid, signal.SIGTERM)
+    deadline = time.monotonic() + max(term_timeout_s, 0.0)
+    while time.monotonic() < deadline:
+        if not is_pid_alive(pid):
+            return
+        time.sleep(0.05)
+    if is_pid_alive(pid):
+        with contextlib.suppress(ProcessLookupError, OSError):
+            os.kill(pid, signal.SIGKILL)
+        kill_deadline = time.monotonic() + max(kill_timeout_s, 0.0)
+        while time.monotonic() < kill_deadline:
+            if not is_pid_alive(pid):
+                return
+            time.sleep(0.05)
+
+
+def _wait_for_other_slots_to_drain(
+    profile_dir: Path,
+    max_concurrency: int,
+    *,
+    expected_self_slots: int = 1,
+    timeout_s: float = 10.0,
+) -> None:
+    """Poll until no other concurrent slots are active before recycling a shared browser."""
+    deadline = time.monotonic() + max(timeout_s, 0.0)
+    while time.monotonic() < deadline:
+        if active_slot_count(profile_dir, max_concurrency) <= expected_self_slots:
+            return
+        time.sleep(0.05)
+
+
+def probe_cdp_ws_url(port: int, timeout_s: float = 1.0) -> str:
+    """Query loopback CDP /json/version bypassing any ambient HTTP proxy env vars."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(f"http://127.0.0.1:{port}/json/version", timeout=timeout_s) as resp:
+        info = json.loads(resp.read().decode("utf-8"))
+        return str(info.get("webSocketDebuggerUrl") or "")
+
+
+def spawn_cdp_browser(
+    profile_dir: Path,
+    *,
+    proxy_url: str,
+    timezone: str,
+    headed: bool,
+    browser_binary: str,
+    extra_args: list[str] | None,
+) -> BrowserMetadata:
+    patch_webrtc_preferences(profile_dir)
+    exe = browser_binary
+    if not exe:
+        raise GembridgeError(
+            "BROWSER_LAUNCH_FAILED",
+            "Chromium executable path is empty",
+            "verify Playwright Chromium is installed (`playwright install chromium`)",
+        )
+    devtools_file = profile_dir / "DevToolsActivePort"
+    with contextlib.suppress(OSError):
+        devtools_file.unlink()
+
+    args = build_chromium_args(proxy_url, extra_args, remote_debugging_port=0)
+    if not headed:
+        args.append("--headless=new")
+    args.append(f"--user-data-dir={profile_dir}")
+    env = {**os.environ, "TZ": timezone}
+
+    proc = subprocess.Popen(
+        [exe, *args],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    ws_url = ""
+    deadline = time.monotonic() + 15.0
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise GembridgeError(
+                "BROWSER_LAUNCH_FAILED",
+                f"Chromium exited immediately with code {proc.returncode}",
+                "check Chromium binary and profile permissions",
+            )
+        if devtools_file.exists():
+            lines = devtools_file.read_text(encoding="utf-8").splitlines()
+            if lines and lines[0].isdigit():
+                port = int(lines[0])
+                with contextlib.suppress(Exception):
+                    ws_url = probe_cdp_ws_url(port, timeout_s=1.0)
+                    if ws_url:
+                        break
+        time.sleep(0.1)
+    if not ws_url:
+        stop_browser_process(proc.pid)
+        raise GembridgeError(
+            "BROWSER_LAUNCH_FAILED",
+            "timed out waiting for Chromium CDP endpoint",
+            "verify Playwright Chromium is installed (`playwright install chromium`)",
+        )
+    meta = BrowserMetadata(pid=proc.pid, ws_url=ws_url, proxy_url=proxy_url, timezone=timezone)
+    write_browser_metadata(profile_dir, meta)
+    return meta
+
+
+def ensure_cdp_browser(
+    profile_dir: Path,
+    *,
+    proxy_url: str,
+    timezone: str,
+    headed: bool,
+    browser_binary: str,
+    extra_args: list[str] | None,
+    max_concurrency: int = 1,
+    drain_timeout_s: float = 10.0,
+) -> BrowserMetadata:
+    with browser_lock(profile_dir):
+        meta = read_browser_metadata(profile_dir)
+        if meta is not None and meta.proxy_url == proxy_url and meta.timezone == timezone:
+            return meta
+        if meta is not None:
+            _wait_for_other_slots_to_drain(
+                profile_dir,
+                max_concurrency,
+                expected_self_slots=1,
+                timeout_s=drain_timeout_s,
+            )
+            stop_browser_process(meta.pid)
+            clear_browser_metadata(profile_dir)
+        return spawn_cdp_browser(
+            profile_dir,
+            proxy_url=proxy_url,
+            timezone=timezone,
+            headed=headed,
+            browser_binary=browser_binary,
+            extra_args=extra_args,
+        )
+
+
+def close_profile_browser(profile_dir: Path) -> None:
+    with browser_lock(profile_dir):
+        meta = read_browser_metadata(profile_dir)
+        if meta is not None:
+            stop_browser_process(meta.pid)
+            clear_browser_metadata(profile_dir)
+
+
+def shutdown_idle_browser(profile_dir: Path, max_concurrency: int) -> None:
+    with browser_lock(profile_dir):
+        if active_slot_count(profile_dir, max_concurrency) == 0:
+            meta = read_browser_metadata(profile_dir)
+            if meta is not None:
+                stop_browser_process(meta.pid)
+                clear_browser_metadata(profile_dir)

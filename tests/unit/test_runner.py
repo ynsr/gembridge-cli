@@ -116,6 +116,25 @@ def test_execute_ask_streams_and_promotes_partial_error_to_exit_4(monkeypatch, t
             )
         assert exc_early.value.exit_code == 1
         assert active_slot_count(tmp_path / "p1", 3) == 0
+
+        # Non-streaming error AFTER chunks (on_delta=None) -> preserve original exit code (1), NOT PARTIAL_RESPONSE (4)
+        fb_non_stream = FakeBackend(
+            chunks=["partial-chunk"],
+            fail_after_chunks=GembridgeError("RESPONSE_TIMEOUT", "stalled", "retry"),
+        )
+        with pytest.raises(GembridgeError) as exc_non_stream:
+            execute_ask(
+                cfg,
+                prompt_arg="hello",
+                cwd=tmp_path,
+                backend=fb_non_stream,
+                geoip_transport=tz_t,
+                on_delta=None,
+            )
+        assert exc_non_stream.value.exit_code == 1
+        assert exc_non_stream.value.code == "RESPONSE_TIMEOUT"
+        assert fb_non_stream.shutdown_idle_calls == 1
+        assert active_slot_count(tmp_path / "p1", 3) == 0
     finally:
         stop.set()
         t.join(timeout=1.0)

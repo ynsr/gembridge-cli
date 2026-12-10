@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import stat
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -39,6 +41,48 @@ def _check_deps() -> dict[str, Any]:
     return {"name": "deps", "ok": True, "detail": f"{len(_REQUIRED_DEPS)} packages installed"}
 
 
+def _find_playwright_chromium() -> str:
+    try:
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as p:
+            return str(p.chromium.executable_path or "")
+    except Exception:
+        return ""
+
+
+def _check_chromium(picked: tuple[str, ProfileConfig] | None) -> dict[str, Any]:
+    if picked is not None and picked[1].browser_binary:
+        exe = picked[1].browser_binary
+        if Path(exe).is_file():
+            return {"name": "chromium", "ok": True, "detail": exe}
+        return {"name": "chromium", "ok": False, "detail": f"configured browser_binary not found: {exe}"}
+    exe = _find_playwright_chromium()
+    if exe and Path(exe).is_file():
+        return {"name": "chromium", "ok": True, "detail": exe}
+    return {
+        "name": "chromium",
+        "ok": False,
+        "detail": "Playwright Chromium binary not found (run `playwright install chromium`)",
+    }
+
+
+def _check_profile_permissions(cfg: Config) -> dict[str, Any]:
+    bad: list[str] = []
+    checked = 0
+    for name, prof in cfg.profiles.items():
+        pdir = resolve_profile_dir(name, prof)
+        if not pdir.exists():
+            continue
+        checked += 1
+        mode = stat.S_IMODE(pdir.stat().st_mode)
+        if mode != 0o700:
+            bad.append(f"{name}: {oct(mode)} (expected 0o700)")
+    if bad:
+        return {"name": "profile_perms", "ok": False, "detail": "; ".join(bad)}
+    return {"name": "profile_perms", "ok": True, "detail": f"{checked} existing profile dir(s) verified 0o700"}
+
+
 def _pick_profile(cfg: Config) -> tuple[str, ProfileConfig] | None:
     if cfg.default_profile and cfg.default_profile in cfg.profiles:
         return cfg.default_profile, cfg.profiles[cfg.default_profile]
@@ -56,17 +100,28 @@ def run_doctor(
     geoip_transport: httpx.BaseTransport | None = None,
 ) -> tuple[bool, list[dict[str, Any]]]:
     """Run health checks and return (all_ok, checks)."""
-    checks: list[dict[str, Any]] = [_check_deps()]
-    checks.append(
+    picked = _pick_profile(cfg)
+    prof_cfg = picked[1] if picked else None
+
+    checks: list[dict[str, Any]] = [
+        _check_deps(),
+        _check_chromium(picked),
         {
             "name": "config",
             "ok": True,
             "detail": f"{len(cfg.profiles)} profile(s) configured",
-        }
-    )
+        },
+        _check_profile_permissions(cfg),
+    ]
 
-    picked = _pick_profile(cfg)
-    prof_cfg = picked[1] if picked else None
+    if picked is None:
+        checks.append(
+            {
+                "name": "profile",
+                "ok": False,
+                "detail": "no enabled profile configured (run `gembridge profile add ...`)",
+            }
+        )
 
     proxy_url = ""
     proxy_ok = False

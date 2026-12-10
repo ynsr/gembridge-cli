@@ -58,8 +58,8 @@ _DEFAULTS = SelectorSet(
     verification_indicator=(
         'iframe[src*="recaptcha"]',
         'iframe[title*="reCAPTCHA"]',
-        'text="Verify it\'s you"',
-        'text="unusual traffic"',
+        "text=Verify it's you",
+        "text=unusual traffic",
     ),
 )
 

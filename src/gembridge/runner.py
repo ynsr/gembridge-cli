@@ -95,6 +95,7 @@ def execute_ask(
         cwd=cwd,
     )
     acquired = resolve_and_acquire_profile(cfg, profile_name=profile_name, profile_type=profile_type)
+    be: GeminiBackend | None = None
     try:
         proxy_url = resolve_proxy_url(cli_proxy, acquired.profile, cfg)
         verify_proxy_running(proxy_url, timeout_s=cfg.proxy.connect_timeout_s)
@@ -116,8 +117,10 @@ def execute_ask(
             nonlocal emitted_any
             if chunk:
                 emitted_any = True
-                if on_delta is not None:
-                    on_delta(chunk)
+                assert on_delta is not None
+                on_delta(chunk)
+
+        delta_cb: Callable[[str], None] | None = _delta_wrapper if on_delta is not None else None
 
         be = backend or PlaywrightBackend(cfg.selectors)
         try:
@@ -136,7 +139,7 @@ def execute_ask(
                     max_concurrency=acquired.profile.max_concurrency,
                     browser_binary=acquired.profile.browser_binary,
                     extra_args=acquired.profile.extra_args,
-                    on_delta=_delta_wrapper,
+                    on_delta=delta_cb,
                 )
             )
         except GembridgeError as exc:
@@ -162,6 +165,8 @@ def execute_ask(
         )
     finally:
         acquired.lease.release()
+        if be is not None:
+            be.shutdown_if_idle(acquired.profile_dir, acquired.profile.max_concurrency)
 
 
 def execute_status(

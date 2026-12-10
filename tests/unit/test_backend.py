@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import asyncio
 import json
 
@@ -86,3 +88,84 @@ def test_fake_backend_streaming_and_error():
             )
         )
     assert exc_info.value.code == "RESPONSE_TIMEOUT"
+
+
+def test_verification_selectors_use_unquoted_substring_match():
+    sel = build_selectors()
+    assert "text=Verify it's you" in sel.verification_indicator
+    assert "text=unusual traffic" in sel.verification_indicator
+
+
+def test_first_visible_uses_wait_for_and_falls_back():
+    from gembridge.backend import PlaywrightBackend
+
+    calls: list[tuple[str, str, int]] = []
+
+    class _FakeLoc:
+        def __init__(self, sel: str, ok: bool) -> None:
+            self._sel = sel
+            self._ok = ok
+
+        @property
+        def first(self) -> _FakeLoc:
+            return self
+
+        async def wait_for(self, *, state: str, timeout: int) -> None:
+            calls.append((self._sel, state, timeout))
+            if not self._ok:
+                raise TimeoutError("not visible")
+
+    class _FakePage:
+        def locator(self, sel: str) -> _FakeLoc:
+            return _FakeLoc(sel, ok=(sel == "sel-b"))
+
+    be = PlaywrightBackend()
+    found = asyncio.run(be._first_visible(_FakePage(), ("sel-a", "sel-b"), timeout_ms=400))
+    assert found is not None
+    assert [c[0] for c in calls] == ["sel-a", "sel-b"]
+    assert all(c[1] == "visible" for c in calls)
+
+
+def test_stop_browser_process_escalates_to_sigkill(monkeypatch):
+    import signal
+
+    import gembridge.browser_cdp as cdp_mod
+
+    sent: list[tuple[int, int]] = []
+    monkeypatch.setattr(cdp_mod.os, "kill", lambda pid, sig: sent.append((pid, sig)))
+    monkeypatch.setattr(cdp_mod, "is_pid_alive", lambda pid: True)
+    cdp_mod.stop_browser_process(99999, term_timeout_s=0.05, kill_timeout_s=0.05)
+    assert sent == [(99999, signal.SIGTERM), (99999, signal.SIGKILL)]
+
+
+def test_probe_cdp_ws_url_bypasses_ambient_http_proxy(monkeypatch):
+    import http.server
+    import threading
+
+    import gembridge.browser_cdp as cdp_mod
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            body = json.dumps({"webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/browser/abc"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+        monkeypatch.setenv("all_proxy", "socks5://127.0.0.1:1")
+        ws = cdp_mod.probe_cdp_ws_url(port, timeout_s=2.0)
+        assert ws == "ws://127.0.0.1:9222/devtools/browser/abc"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=1.0)

@@ -46,11 +46,21 @@ def test_doctor_reports_missing_when_proxy_down(monkeypatch, tmp_path):
 def test_doctor_reports_ok_when_proxy_tz_and_auth_pass(monkeypatch, tmp_path):
     monkeypatch.setenv("GEMBRIDGE_CONFIG_DIR", str(tmp_path / "cfg"))
     monkeypatch.setenv("GEMBRIDGE_STATE_DIR", str(tmp_path / "state"))
+    fake_chrome = tmp_path / "chrome"
+    fake_chrome.write_text("#!/bin/sh\n", encoding="utf-8")
+    pdir = tmp_path / "p1"
+    pdir.mkdir(mode=0o700)
     srv, port = _start_socks5_stub()
     try:
         cfg = Config(
             default_profile="p1",
-            profiles={"p1": ProfileConfig(type="free", user_data_dir=str(tmp_path / "p1"))},
+            profiles={
+                "p1": ProfileConfig(
+                    type="free",
+                    user_data_dir=str(pdir),
+                    browser_binary=str(fake_chrome),
+                )
+            },
         )
         cfg.proxy.url = f"socks5://127.0.0.1:{port}"
         cfg.proxy.timezone = "America/New_York"
@@ -59,8 +69,42 @@ def test_doctor_reports_ok_when_proxy_tz_and_auth_pass(monkeypatch, tmp_path):
         )
         ok, checks = run_doctor(cfg, backend=FakeBackend(authenticated=True), geoip_transport=transport)
         assert ok is True
+        assert any(c["name"] == "chromium" and c["ok"] is True for c in checks)
+        assert any(c["name"] == "profile_perms" and c["ok"] is True for c in checks)
         assert any(c["name"] == "proxy" and c["ok"] is True for c in checks)
         assert any(c["name"] == "timezone" and c["ok"] is True for c in checks)
         assert any(c["name"] == "auth" and c["ok"] is True for c in checks)
     finally:
         srv.close()
+
+
+def test_doctor_fails_on_zero_profiles_bad_perms_and_missing_chromium(monkeypatch, tmp_path):
+    import stat
+
+    import gembridge.doctor as doctor_mod
+
+    monkeypatch.setenv("GEMBRIDGE_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("GEMBRIDGE_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr(doctor_mod, "_find_playwright_chromium", lambda: "")
+
+    # Zero profiles -> must fail with profile check and missing chromium
+    cfg_empty = Config(default_profile="", profiles={})
+    cfg_empty.proxy.url = "socks5://127.0.0.1:1"
+    ok_empty, checks_empty = run_doctor(cfg_empty, backend=FakeBackend())
+    assert ok_empty is False
+    assert any(c["name"] == "profile" and c["ok"] is False for c in checks_empty)
+    assert any(c["name"] == "chromium" and c["ok"] is False for c in checks_empty)
+
+    # Profile dir with 0o755 -> fails read-only check without mutating mode
+    bad_dir = tmp_path / "bad_profile"
+    bad_dir.mkdir()
+    bad_dir.chmod(0o755)
+    cfg_bad = Config(
+        default_profile="p1",
+        profiles={"p1": ProfileConfig(type="free", user_data_dir=str(bad_dir))},
+    )
+    cfg_bad.proxy.url = "socks5://127.0.0.1:1"
+    ok_bad, checks_bad = run_doctor(cfg_bad, backend=FakeBackend())
+    assert ok_bad is False
+    assert any(c["name"] == "profile_perms" and c["ok"] is False for c in checks_bad)
+    assert stat.S_IMODE(bad_dir.stat().st_mode) == 0o755

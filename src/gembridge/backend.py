@@ -4,27 +4,31 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import os
-import signal
-import subprocess
 import time
-import urllib.request
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NamedTuple
 
+from .browser_cdp import (
+    BASE_LAUNCH_ARGS as BASE_LAUNCH_ARGS,
+)
+from .browser_cdp import (
+    build_chromium_args as build_chromium_args,
+)
+from .browser_cdp import (
+    close_profile_browser as _close_profile_browser,
+)
+from .browser_cdp import (
+    ensure_cdp_browser,
+    shutdown_idle_browser,
+)
+from .browser_cdp import (
+    patch_webrtc_preferences as patch_webrtc_preferences,
+)
 from .config import SelectorsConfig
 from .errors import GembridgeError
-from .locking import (
-    BrowserMetadata,
-    active_slot_count,
-    browser_lock,
-    clear_browser_metadata,
-    read_browser_metadata,
-    write_browser_metadata,
-)
 from .selectors import SelectorSet, build_selectors
 
 GEMINI_APP_URL = "https://gemini.google.com/app"
@@ -41,14 +45,6 @@ WEBRTC_DISABLE_INIT_SCRIPT = """
 })();
 """
 
-BASE_LAUNCH_ARGS = [
-    "--password-store=basic",
-    "--no-first-run",
-    "--no-default-browser-check",
-    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-    "--enforce-webrtc-ip-permission-check",
-]
-
 
 class StreamChunk(NamedTuple):
     delta: str
@@ -59,38 +55,6 @@ class AskResponse(NamedTuple):
     response: str
     model: str | None
     chat_url: str
-
-
-def build_chromium_args(
-    proxy_url: str,
-    extra_args: list[str] | None = None,
-    remote_debugging_port: int | None = None,
-) -> list[str]:
-    args = [f"--proxy-server={proxy_url}", *BASE_LAUNCH_ARGS]
-    if remote_debugging_port is not None:
-        args.extend(["--remote-debugging-address=127.0.0.1", f"--remote-debugging-port={remote_debugging_port}"])
-    if extra_args:
-        args.extend(extra_args)
-    return args
-
-
-def patch_webrtc_preferences(profile_dir: Path) -> Path:
-    prefs_path = profile_dir / "Default" / "Preferences"
-    prefs_path.parent.mkdir(parents=True, exist_ok=True)
-    data: dict[str, Any] = {}
-    if prefs_path.exists():
-        with contextlib.suppress(OSError, ValueError):
-            loaded = json.loads(prefs_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                data = loaded
-    raw_webrtc = data.get("webrtc")
-    webrtc: dict[str, Any] = raw_webrtc if isinstance(raw_webrtc, dict) else {}
-    webrtc["ip_handling_policy"] = "disable_non_proxied_udp"
-    webrtc["multiple_routes_enabled"] = False
-    webrtc["nonproxied_udp_enabled"] = False
-    data["webrtc"] = webrtc
-    prefs_path.write_text(json.dumps(data), encoding="utf-8")
-    return prefs_path
 
 
 class GeminiBackend(ABC):
@@ -117,6 +81,9 @@ class GeminiBackend(ABC):
     @abstractmethod
     def close_profile_browser(self, profile_dir: Path) -> None: ...
 
+    @abstractmethod
+    def shutdown_if_idle(self, profile_dir: Path, max_concurrency: int) -> None: ...
+
 
 class FakeBackend(GeminiBackend):
     """Offline deterministic backend for unit and integration tests."""
@@ -136,6 +103,7 @@ class FakeBackend(GeminiBackend):
         self.fail_after_chunks = fail_after_chunks
         self.fail_before_stream = fail_before_stream
         self.closed_browser_calls = 0
+        self.shutdown_idle_calls = 0
         self.calls: list[dict[str, Any]] = []
 
     async def ask(
@@ -173,6 +141,9 @@ class FakeBackend(GeminiBackend):
     def close_profile_browser(self, profile_dir: Path) -> None:
         self.closed_browser_calls += 1
 
+    def shutdown_if_idle(self, profile_dir: Path, max_concurrency: int) -> None:
+        self.shutdown_idle_calls += 1
+
 
 class PlaywrightBackend(GeminiBackend):
     """Real Playwright Chromium backend with CDP multi-tab sharing and hardening."""
@@ -181,120 +152,33 @@ class PlaywrightBackend(GeminiBackend):
         self.selectors: SelectorSet = build_selectors(selector_overrides)
 
     def close_profile_browser(self, profile_dir: Path) -> None:
-        with browser_lock(profile_dir):
-            meta = read_browser_metadata(profile_dir)
-            if meta is not None:
-                with contextlib.suppress(ProcessLookupError, OSError):
-                    os.kill(meta.pid, signal.SIGTERM)
-                clear_browser_metadata(profile_dir)
+        _close_profile_browser(profile_dir)
 
-    def _spawn_cdp_browser(
-        self,
-        profile_dir: Path,
-        *,
-        proxy_url: str,
-        timezone: str,
-        headed: bool,
-        browser_binary: str,
-        extra_args: list[str] | None,
-    ) -> BrowserMetadata:
-        patch_webrtc_preferences(profile_dir)
-        exe = browser_binary
-        if not exe:
-            raise GembridgeError(
-                "BROWSER_LAUNCH_FAILED",
-                "Chromium executable path is empty",
-                "verify Playwright Chromium is installed (`playwright install chromium`)",
-            )
-        args = build_chromium_args(proxy_url, extra_args, remote_debugging_port=0)
-        if not headed:
-            args.append("--headless=new")
-        args.append(f"--user-data-dir={profile_dir}")
-        env = {**os.environ, "TZ": timezone}
-
-        proc = subprocess.Popen(
-            [exe, *args],
-            env=env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        ws_url = ""
-        devtools_file = profile_dir / "DevToolsActivePort"
-        deadline = time.monotonic() + 15.0
-        while time.monotonic() < deadline:
-            if proc.poll() is not None:
-                raise GembridgeError(
-                    "BROWSER_LAUNCH_FAILED",
-                    f"Chromium exited immediately with code {proc.returncode}",
-                    "check Chromium binary and profile permissions",
-                )
-            if devtools_file.exists():
-                lines = devtools_file.read_text(encoding="utf-8").splitlines()
-                if lines and lines[0].isdigit():
-                    port = int(lines[0])
-                    with contextlib.suppress(Exception):
-                        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=1.0) as resp:
-                            info = json.loads(resp.read().decode("utf-8"))
-                            ws_url = str(info.get("webSocketDebuggerUrl") or "")
-                            if ws_url:
-                                break
-            time.sleep(0.1)
-        if not ws_url:
-            with contextlib.suppress(OSError):
-                proc.terminate()
-            raise GembridgeError(
-                "BROWSER_LAUNCH_FAILED",
-                "timed out waiting for Chromium CDP endpoint",
-                "verify Playwright Chromium is installed (`playwright install chromium`)",
-            )
-        meta = BrowserMetadata(pid=proc.pid, ws_url=ws_url, proxy_url=proxy_url, timezone=timezone)
-        write_browser_metadata(profile_dir, meta)
-        return meta
-
-    def _ensure_browser(
-        self,
-        profile_dir: Path,
-        *,
-        proxy_url: str,
-        timezone: str,
-        headed: bool,
-        browser_binary: str,
-        extra_args: list[str] | None,
-    ) -> BrowserMetadata:
-        with browser_lock(profile_dir):
-            meta = read_browser_metadata(profile_dir)
-            if meta is not None and meta.proxy_url == proxy_url and meta.timezone == timezone:
-                return meta
-            if meta is not None:
-                with contextlib.suppress(OSError):
-                    os.kill(meta.pid, signal.SIGTERM)
-                clear_browser_metadata(profile_dir)
-            return self._spawn_cdp_browser(
-                profile_dir,
-                proxy_url=proxy_url,
-                timezone=timezone,
-                headed=headed,
-                browser_binary=browser_binary,
-                extra_args=extra_args,
-            )
-
-    def _maybe_shutdown_idle_browser(self, profile_dir: Path, max_concurrency: int) -> None:
-        with browser_lock(profile_dir):
-            if active_slot_count(profile_dir, max_concurrency) == 0:
-                meta = read_browser_metadata(profile_dir)
-                if meta is not None:
-                    with contextlib.suppress(OSError):
-                        os.kill(meta.pid, signal.SIGTERM)
-                    clear_browser_metadata(profile_dir)
+    def shutdown_if_idle(self, profile_dir: Path, max_concurrency: int) -> None:
+        shutdown_idle_browser(profile_dir, max_concurrency)
 
     async def _first_visible(self, page: Any, selectors: tuple[str, ...], timeout_ms: int = 3000) -> Any | None:
-        for sel in selectors:
+        if not selectors:
+            return None
+        deadline = time.monotonic() + max(timeout_ms, 0) / 1000.0
+        total = len(selectors)
+        for idx, sel in enumerate(selectors):
+            remaining_count = total - idx
+            remaining_ms = max(50, int((deadline - time.monotonic()) * 1000 / remaining_count))
             loc = page.locator(sel).first
             with contextlib.suppress(Exception):
-                if await loc.is_visible(timeout=timeout_ms):
-                    return loc
+                await loc.wait_for(state="visible", timeout=remaining_ms)
+                return loc
+            if time.monotonic() >= deadline:
+                break
         return None
+
+    async def _any_visible_now(self, page: Any, selectors: tuple[str, ...]) -> bool:
+        for sel in selectors:
+            with contextlib.suppress(Exception):
+                if await page.locator(sel).first.is_visible():
+                    return True
+        return False
 
     async def _prepare_page(self, browser: Any, timezone: str) -> Any:
         ctx = browser.contexts[0] if browser.contexts else await browser.new_context()
@@ -323,6 +207,7 @@ class PlaywrightBackend(GeminiBackend):
         if btn is None:
             raise GembridgeError("UI_SELECTOR_FAILED", "could not locate Gemini model picker", "check selectors config")
         await btn.click()
+        await self._first_visible(page, self.selectors.model_option, timeout_ms=3000)
         target = model.strip().lower()
         visible_labels: list[str] = []
         for sel in self.selectors.model_option:
@@ -352,13 +237,14 @@ class PlaywrightBackend(GeminiBackend):
         page = None
         async with async_playwright() as p:
             exe = browser_binary or p.chromium.executable_path
-            meta = self._ensure_browser(
+            meta = ensure_cdp_browser(
                 profile_dir,
                 proxy_url=proxy_url,
                 timezone=timezone,
                 headed=headed,
                 browser_binary=exe,
                 extra_args=extra_args,
+                max_concurrency=max_concurrency,
             )
             browser = await p.chromium.connect_over_cdp(meta.ws_url)
             try:
@@ -409,7 +295,7 @@ class PlaywrightBackend(GeminiBackend):
                         if on_delta is not None:
                             on_delta(delta)
 
-                    generating = await self._first_visible(page, self.selectors.stop_button, timeout_ms=150) is not None
+                    generating = await self._any_visible_now(page, self.selectors.stop_button)
                     if saw_response and not generating and (time.monotonic() - last_change) * 1000 >= settle_ms:
                         return AskResponse(response=emitted.strip(), model=model, chat_url=page.url)
                     await asyncio.sleep(poll_interval_ms / 1000.0)
@@ -423,7 +309,6 @@ class PlaywrightBackend(GeminiBackend):
                         await page.close()
                 with contextlib.suppress(Exception):
                     await browser.close()
-                self._maybe_shutdown_idle_browser(profile_dir, max_concurrency)
 
     async def probe_auth(
         self, *, profile_dir: Path, proxy_url: str, timezone: str, max_concurrency: int,
@@ -434,13 +319,14 @@ class PlaywrightBackend(GeminiBackend):
         page = None
         async with async_playwright() as p:
             exe = browser_binary or p.chromium.executable_path
-            meta = self._ensure_browser(
+            meta = ensure_cdp_browser(
                 profile_dir,
                 proxy_url=proxy_url,
                 timezone=timezone,
                 headed=False,
                 browser_binary=exe,
                 extra_args=extra_args,
+                max_concurrency=max_concurrency,
             )
             browser = await p.chromium.connect_over_cdp(meta.ws_url)
             try:
@@ -455,7 +341,7 @@ class PlaywrightBackend(GeminiBackend):
                         await page.close()
                 with contextlib.suppress(Exception):
                     await browser.close()
-                self._maybe_shutdown_idle_browser(profile_dir, max_concurrency)
+                self.shutdown_if_idle(profile_dir, max_concurrency)
 
     async def headed_login(
         self, *, profile_dir: Path, proxy_url: str, timezone: str, timeout_s: float,
@@ -476,15 +362,25 @@ class PlaywrightBackend(GeminiBackend):
 
         async with async_playwright() as p:
             ctx = await p.chromium.launch_persistent_context(str(profile_dir), **launch_kwargs)
+            await ctx.add_init_script(WEBRTC_DISABLE_INIT_SCRIPT)
+            tz_tasks: list[asyncio.Task[None]] = []
+
+            async def _apply_tz(pg: Any) -> None:
+                with contextlib.suppress(Exception):
+                    cdp = await ctx.new_cdp_session(pg)
+                    await cdp.send("Emulation.setTimezoneOverride", {"timezoneId": timezone})
+
+            def _on_page(pg: Any) -> None:
+                tz_tasks.append(asyncio.create_task(_apply_tz(pg)))
+
+            ctx.on("page", _on_page)
             pages = list(ctx.pages) or [await ctx.new_page()]
             for pg in pages:
-                await pg.add_init_script(WEBRTC_DISABLE_INIT_SCRIPT)
-                cdp = await ctx.new_cdp_session(pg)
-                await cdp.send("Emulation.setTimezoneOverride", {"timezoneId": timezone})
+                await _apply_tz(pg)
             await pages[0].goto(GEMINI_APP_URL, wait_until="domcontentloaded", timeout=30000)
             try:
                 await asyncio.wait_for(
-                    asyncio.gather(*[pg.wait_for_event("close", timeout=timeout_s * 1000) for pg in pages]),
+                    ctx.wait_for_event("close", timeout=timeout_s * 1000),
                     timeout=timeout_s,
                 )
             except TimeoutError as exc:
@@ -494,5 +390,7 @@ class PlaywrightBackend(GeminiBackend):
                     "close the browser window after signing in",
                 ) from exc
             finally:
+                for task in tz_tasks:
+                    task.cancel()
                 with contextlib.suppress(Exception):
                     await ctx.close()
