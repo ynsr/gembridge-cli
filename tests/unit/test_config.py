@@ -1,0 +1,160 @@
+"""Unit tests for gembridge.config: TOML load/save/validate and profile CRUD."""
+
+import pytest
+
+from gembridge.config import (
+    Config,
+    ProfileConfig,
+    add_profile,
+    config_path,
+    load_config,
+    remove_profile,
+    resolve_profile_dir,
+    save_config,
+    state_dir,
+    use_profile,
+    validate_profile_name,
+)
+from gembridge.errors import GembridgeError
+
+
+def test_default_config_when_missing(monkeypatch, tmp_path):
+    monkeypatch.setenv("GEMBRIDGE_CONFIG_DIR", str(tmp_path / "cfg"))
+    cfg = load_config()
+    assert isinstance(cfg, Config)
+    assert cfg.proxy.url == "socks5://localhost:20170"
+    assert cfg.proxy.timezone == "America/New_York"
+    assert cfg.proxy.timezone_mode == "strict"
+    assert cfg.proxy.tz_check_interval_s == 900
+    assert cfg.profiles == {}
+
+
+def test_corrupt_toml_raises_config_error(monkeypatch, tmp_path):
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    bad_file = cfg_dir / "config.toml"
+    bad_file.write_text("default_profile = [unclosed\n", encoding="utf-8")
+    monkeypatch.setenv("GEMBRIDGE_CONFIG_DIR", str(cfg_dir))
+    with pytest.raises(GembridgeError) as exc_info:
+        load_config()
+    assert exc_info.value.code == "CONFIG_ERROR"
+    assert exc_info.value.exit_code == 2
+    assert str(bad_file) in exc_info.value.message
+
+
+@pytest.mark.parametrize("bad_name", ["../evil", "a/b", "bad name", "", ".hidden", "-dash"])
+def test_invalid_profile_name_rejected(bad_name):
+    with pytest.raises(GembridgeError) as exc_info:
+        validate_profile_name(bad_name)
+    assert exc_info.value.code == "CONFIG_ERROR"
+    assert exc_info.value.exit_code == 2
+
+
+def test_profile_crud_roundtrip(monkeypatch, tmp_path):
+    monkeypatch.setenv("GEMBRIDGE_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("GEMBRIDGE_DATA_DIR", str(tmp_path / "data"))
+
+    cfg, prof_dir = add_profile(
+        name="work-paid",
+        profile_type="paid",
+        default_model="Gemini 4 Neon",
+        set_default=True,
+    )
+    assert prof_dir.exists()
+    assert (prof_dir.stat().st_mode & 0o777) == 0o700
+    assert cfg.default_profile == "work-paid"
+    assert cfg.profiles["work-paid"].type == "paid"
+    assert cfg.profiles["work-paid"].default_model == "Gemini 4 Neon"
+
+    add_profile(name="free-1", profile_type="free", default_model=None)
+    cfg2 = use_profile("free-1")
+    assert cfg2.default_profile == "free-1"
+    assert load_config().default_profile == "free-1"
+
+    cfg3, removed_dir = remove_profile("work-paid", delete_data=True)
+    assert "work-paid" not in cfg3.profiles
+    assert removed_dir == prof_dir
+    assert not prof_dir.exists()
+    assert config_path().exists()
+
+
+def test_unknown_keys_rejected_by_pydantic(monkeypatch, tmp_path):
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "config.toml").write_text("bogus_key = 123\n", encoding="utf-8")
+    monkeypatch.setenv("GEMBRIDGE_CONFIG_DIR", str(cfg_dir))
+    with pytest.raises(GembridgeError) as exc_info:
+        load_config()
+    assert exc_info.value.code == "CONFIG_ERROR"
+
+
+def test_duplicate_profile_raises_config_error(monkeypatch, tmp_path):
+    monkeypatch.setenv("GEMBRIDGE_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("GEMBRIDGE_DATA_DIR", str(tmp_path / "data"))
+    add_profile(name="work", profile_type="free")
+    with pytest.raises(GembridgeError) as exc_info:
+        add_profile(name="work", profile_type="paid")
+    assert exc_info.value.code == "CONFIG_ERROR"
+    assert exc_info.value.exit_code == 2
+
+
+def test_use_and_remove_missing_profile_raise_not_found(monkeypatch, tmp_path):
+    monkeypatch.setenv("GEMBRIDGE_CONFIG_DIR", str(tmp_path / "cfg"))
+    with pytest.raises(GembridgeError) as use_exc:
+        use_profile("missing")
+    assert use_exc.value.code == "PROFILE_NOT_FOUND"
+    assert use_exc.value.exit_code == 2
+
+    with pytest.raises(GembridgeError) as rm_exc:
+        remove_profile("missing")
+    assert rm_exc.value.code == "PROFILE_NOT_FOUND"
+    assert rm_exc.value.exit_code == 2
+
+
+def test_remove_default_profile_promotes_next_and_keeps_data_when_disabled(monkeypatch, tmp_path):
+    monkeypatch.setenv("GEMBRIDGE_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("GEMBRIDGE_DATA_DIR", str(tmp_path / "data"))
+    _, dir_a = add_profile(name="alpha", profile_type="free")
+    add_profile(name="beta", profile_type="paid")
+
+    cfg, removed_dir = remove_profile("alpha", delete_data=False)
+    assert removed_dir is None
+    assert dir_a.exists()
+    assert cfg.default_profile == "beta"
+
+
+def test_dangling_default_profile_rejected_on_load(monkeypatch, tmp_path):
+    monkeypatch.setenv("GEMBRIDGE_CONFIG_DIR", str(tmp_path / "cfg"))
+    cfg = Config(default_profile="ghost")
+    save_config(cfg)
+    with pytest.raises(GembridgeError) as exc_info:
+        load_config()
+    assert exc_info.value.code == "CONFIG_ERROR"
+
+
+def test_resolve_profile_dir_custom_and_state_dir(monkeypatch, tmp_path):
+    custom_dir = tmp_path / "custom-browser"
+    monkeypatch.setenv("GEMBRIDGE_STATE_DIR", str(tmp_path / "state"))
+    assert state_dir() == tmp_path / "state"
+    prof = ProfileConfig(type="free", user_data_dir=str(custom_dir))
+    assert resolve_profile_dir("work", prof) == custom_dir.resolve()
+
+
+@pytest.mark.parametrize(
+    "toml_body",
+    [
+        "[proxy]\nconnect_timeout_s = 0\n",
+        "[proxy]\nconnect_timeout_s = 61\n",
+        "[proxy]\ntz_check_interval_s = -1\n",
+        "[profiles.bad]\ntype = \"free\"\nmax_concurrency = 0\n",
+        "[profiles.bad]\ntype = \"free\"\nmax_concurrency = 4\n",
+    ],
+)
+def test_range_validators_reject_out_of_bounds(monkeypatch, tmp_path, toml_body):
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "config.toml").write_text(toml_body, encoding="utf-8")
+    monkeypatch.setenv("GEMBRIDGE_CONFIG_DIR", str(cfg_dir))
+    with pytest.raises(GembridgeError) as exc_info:
+        load_config()
+    assert exc_info.value.code == "CONFIG_ERROR"

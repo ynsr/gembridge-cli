@@ -1,0 +1,240 @@
+"""config.py: TOML load/save/validate and profile CRUD."""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import tomllib
+from pathlib import Path
+from typing import Literal
+
+import pydantic
+import tomli_w
+from platformdirs import user_config_dir, user_data_dir, user_state_dir
+
+from .errors import GembridgeError
+
+ProfileType = Literal["free", "paid"]
+TimezoneMode = Literal["strict", "auto"]
+
+_PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+
+DEFAULT_GEOIP_URLS = [
+    "https://ipwho.is/",
+    "https://ipapi.co/json/",
+]
+
+
+class ProxyConfig(pydantic.BaseModel):
+    model_config = {"extra": "forbid"}
+    url: str = "socks5://localhost:20170"
+    connect_timeout_s: float = 3.0
+    timezone: str = "America/New_York"
+    timezone_mode: TimezoneMode = "strict"
+    tz_check_interval_s: int = 900
+    geoip_urls: list[str] = list(DEFAULT_GEOIP_URLS)
+
+    @pydantic.field_validator("connect_timeout_s")
+    @classmethod
+    def _positive_timeout(cls, v: float) -> float:
+        if v <= 0 or v > 60:
+            raise ValueError("connect_timeout_s must be between 0 and 60")
+        return v
+
+    @pydantic.field_validator("tz_check_interval_s")
+    @classmethod
+    def _valid_interval(cls, v: int) -> int:
+        if v < 0:
+            raise ValueError("tz_check_interval_s must be >= 0")
+        return v
+
+
+class LimitsConfig(pydantic.BaseModel):
+    model_config = {"extra": "forbid"}
+    timeout_s: int = 300
+    lock_wait_s: int = 180
+    poll_interval_ms: int = 150
+    settle_ms: int = 600
+    login_timeout_s: int = 600
+
+
+class SelectorsConfig(pydantic.BaseModel):
+    model_config = {"extra": "forbid"}
+    composer: list[str] = []
+    send_button: list[str] = []
+    model_picker_button: list[str] = []
+    model_option: list[str] = []
+    response_container: list[str] = []
+    stop_button: list[str] = []
+    sign_in_indicator: list[str] = []
+    verification_indicator: list[str] = []
+
+
+class ProfileConfig(pydantic.BaseModel):
+    model_config = {"extra": "forbid"}
+    type: ProfileType
+    default_model: str | None = None
+    proxy: str | None = None
+    timezone: str | None = None
+    max_concurrency: int = 3
+    enabled: bool = True
+    user_data_dir: str = ""
+    browser_binary: str = ""
+    extra_args: list[str] = []
+
+    @pydantic.field_validator("max_concurrency")
+    @classmethod
+    def _concurrency_range(cls, v: int) -> int:
+        if v < 1 or v > 3:
+            raise ValueError("max_concurrency must be between 1 and 3")
+        return v
+
+
+class Config(pydantic.BaseModel):
+    model_config = {"extra": "forbid"}
+    default_profile: str = ""
+    proxy: ProxyConfig = ProxyConfig()
+    limits: LimitsConfig = LimitsConfig()
+    selectors: SelectorsConfig = SelectorsConfig()
+    profiles: dict[str, ProfileConfig] = {}
+
+
+def config_dir() -> Path:
+    return Path(os.environ.get("GEMBRIDGE_CONFIG_DIR") or user_config_dir("gembridge"))
+
+
+def data_dir() -> Path:
+    return Path(os.environ.get("GEMBRIDGE_DATA_DIR") or user_data_dir("gembridge"))
+
+
+def state_dir() -> Path:
+    return Path(os.environ.get("GEMBRIDGE_STATE_DIR") or user_state_dir("gembridge"))
+
+
+def config_path() -> Path:
+    return config_dir() / "config.toml"
+
+
+def validate_profile_name(name: str) -> str:
+    if not _PROFILE_NAME_RE.fullmatch(name):
+        raise GembridgeError(
+            "CONFIG_ERROR",
+            f"invalid profile name {name!r}",
+            "use 1-64 characters starting with letter/digit, containing only letters, digits, '-' or '_'",
+        )
+    return name
+
+
+def resolve_profile_dir(name: str, profile: ProfileConfig) -> Path:
+    validate_profile_name(name)
+    if profile.user_data_dir:
+        return Path(profile.user_data_dir).expanduser().resolve()
+    return (data_dir() / "profiles" / name).resolve()
+
+
+def load_config(path: Path | None = None) -> Config:
+    target = path or config_path()
+    if not target.exists():
+        return Config()
+    try:
+        raw_bytes = target.read_bytes()
+        data = tomllib.loads(raw_bytes.decode("utf-8"))
+        cfg = Config.model_validate(data)
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, pydantic.ValidationError) as exc:
+        raise GembridgeError(
+            "CONFIG_ERROR",
+            f"failed to load config file {target}: {exc}",
+            f"fix or remove {target}",
+        ) from exc
+    for pname in cfg.profiles:
+        validate_profile_name(pname)
+    if cfg.default_profile and cfg.default_profile not in cfg.profiles:
+        raise GembridgeError(
+            "CONFIG_ERROR",
+            f"default_profile {cfg.default_profile!r} not found in {target}",
+            "run `gembridge profile use <name>` or fix default_profile",
+        )
+    return cfg
+
+
+def save_config(cfg: Config, path: Path | None = None) -> Path:
+    target = path or config_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = cfg.model_dump(exclude_none=True)
+    target.write_text(tomli_w.dumps(payload), encoding="utf-8")
+    return target
+
+
+def add_profile(
+    name: str,
+    profile_type: ProfileType,
+    *,
+    default_model: str | None = None,
+    proxy: str | None = None,
+    timezone: str | None = None,
+    max_concurrency: int = 3,
+    user_data_dir_override: str = "",
+    browser_binary: str = "",
+    set_default: bool = False,
+) -> tuple[Config, Path]:
+    validate_profile_name(name)
+    cfg = load_config()
+    if name in cfg.profiles:
+        raise GembridgeError(
+            "CONFIG_ERROR",
+            f"profile {name!r} already exists",
+            "choose another name or remove the existing profile first",
+        )
+    entry = ProfileConfig(
+        type=profile_type,
+        default_model=default_model,
+        proxy=proxy,
+        timezone=timezone,
+        max_concurrency=max_concurrency,
+        user_data_dir=user_data_dir_override,
+        browser_binary=browser_binary,
+    )
+    prof_dir = resolve_profile_dir(name, entry)
+    prof_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(prof_dir, 0o700)
+    cfg.profiles[name] = entry
+    if set_default or not cfg.default_profile:
+        cfg.default_profile = name
+    save_config(cfg)
+    return cfg, prof_dir
+
+
+def use_profile(name: str) -> Config:
+    validate_profile_name(name)
+    cfg = load_config()
+    if name not in cfg.profiles:
+        raise GembridgeError(
+            "PROFILE_NOT_FOUND",
+            f"profile {name!r} does not exist",
+            "run `gembridge profile list` to see available profiles",
+        )
+    cfg.default_profile = name
+    save_config(cfg)
+    return cfg
+
+
+def remove_profile(name: str, delete_data: bool = False) -> tuple[Config, Path | None]:
+    validate_profile_name(name)
+    cfg = load_config()
+    if name not in cfg.profiles:
+        raise GembridgeError(
+            "PROFILE_NOT_FOUND",
+            f"profile {name!r} does not exist",
+            "run `gembridge profile list` to see available profiles",
+        )
+    entry = cfg.profiles.pop(name)
+    prof_dir = resolve_profile_dir(name, entry)
+    if cfg.default_profile == name:
+        cfg.default_profile = next(iter(cfg.profiles), "")
+    save_config(cfg)
+    removed_dir: Path | None = None
+    if delete_data and prof_dir.exists():
+        shutil.rmtree(prof_dir)
+        removed_dir = prof_dir
+    return cfg, removed_dir
