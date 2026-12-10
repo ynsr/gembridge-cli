@@ -69,3 +69,111 @@ def test_completions_show_bash():
     res = runner.invoke(app, ["completions", "show", "bash"])
     assert res.exit_code == 0
     assert "_GEMBRIDGE_COMPLETE" in res.stdout
+
+
+def test_ask_command_and_spec_aliases(monkeypatch, tmp_path):
+    from gembridge import cli as cli_mod
+    from gembridge.runner import AskResult
+
+    captured: dict[str, object] = {}
+
+    def _fake_ask(cfg, **kwargs):
+        captured.update(kwargs)
+        return AskResult(
+            response="hello world",
+            model="gemini-2.5-pro",
+            profile="work",
+            profile_type="paid",
+            chat_url="https://gemini.google.com/app/abc",
+            repo_path=str(tmp_path),
+            elapsed_ms=42,
+            completed_at="2026-12-10T00:00:00Z",
+        )
+
+    monkeypatch.setenv("GEMBRIDGE_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setattr(cli_mod, "execute_ask", _fake_ask)
+    prompt_file = tmp_path / "p.txt"
+    prompt_file.write_text("hi", encoding="utf-8")
+
+    res = runner.invoke(
+        app,
+        [
+            "ask",
+            "--prompt-file",
+            str(prompt_file),
+            "--repo-path",
+            str(tmp_path),
+            "--profile-type",
+            "paid",
+            "--json",
+        ],
+    )
+    assert res.exit_code == 0
+    payload = json.loads(res.stdout)
+    assert payload["response"] == "hello world"
+    assert captured["prompt_file"] == prompt_file
+    assert captured["repo_path"] == tmp_path
+    assert captured["profile_type"] == "paid"
+
+    res_tier = runner.invoke(app, ["ask", "hello", "--tier", "free", "-o", "json"])
+    assert res_tier.exit_code == 0
+    assert captured["profile_type"] == "free"
+
+
+def test_status_and_doctor_commands(monkeypatch, tmp_path):
+    from gembridge import cli as cli_mod
+    from gembridge.runner import StatusResult
+
+    monkeypatch.setenv("GEMBRIDGE_CONFIG_DIR", str(tmp_path / "cfg"))
+    seen: dict[str, object] = {}
+
+    def _fake_status(cfg, **kwargs):
+        seen.update(kwargs)
+        return StatusResult(
+            profile="work",
+            profile_type="paid",
+            proxy_url="socks5://localhost:20170",
+            timezone="America/New_York",
+            detected_timezone="America/New_York",
+            authenticated=True,
+            active_slots=0,
+            max_concurrency=3,
+        )
+
+    monkeypatch.setattr(cli_mod, "execute_status", _fake_status)
+    res_status = runner.invoke(app, ["status", "--tier", "paid", "-o", "json"])
+    assert res_status.exit_code == 0
+    assert json.loads(res_status.stdout)["profile"] == "work"
+    assert seen["profile_type"] == "paid"
+
+    monkeypatch.setattr(
+        cli_mod,
+        "run_doctor",
+        lambda cfg, **kwargs: (True, [{"name": "proxy", "ok": True, "detail": "ok"}]),
+    )
+    res_doc = runner.invoke(app, ["doctor", "-o", "json"])
+    assert res_doc.exit_code == 0
+    assert json.loads(res_doc.stdout)["status"] == "ok"
+
+
+def test_profile_add_spec_aliases(monkeypatch, tmp_path):
+    monkeypatch.setenv("GEMBRIDGE_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("GEMBRIDGE_DATA_DIR", str(tmp_path / "data"))
+    res = runner.invoke(
+        app,
+        [
+            "profile",
+            "add",
+            "aliasprof",
+            "--type",
+            "paid",
+            "--default-model",
+            "gemini-2.5-pro",
+            "--set-default",
+            "--json",
+        ],
+    )
+    assert res.exit_code == 0
+    data = json.loads(res.stdout)
+    assert data["name"] == "aliasprof"
+    assert data["default"] is True
