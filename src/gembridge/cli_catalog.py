@@ -34,7 +34,7 @@ def register_cli_help_catalog() -> None:
         group_meta={
             "profile": GroupMeta(
                 "Manage Gemini browser profiles.",
-                "profile add | profile import-brave -> profile list -> profile use -> profile remove",
+                "profile add -> profile list -> profile show -> profile use -> profile remove",
             ),
             "completions": GroupMeta(
                 "Generate shell completion scripts.",
@@ -117,15 +117,6 @@ def register_cli_help_catalog() -> None:
                 examples=(
                     "gembridge profile remove demo --dry-run",
                     "gembridge profile remove demo --yes",
-                ),
-            ),
-            "profile import-brave": HelpMeta(
-                summary="Clone a logged-in Brave profile into an isolated gembridge profile.",
-                safety=("mutates-local",),
-                key_flags="--list, --from/-s, --type, --model/-m, --overwrite, --default",
-                examples=(
-                    "gembridge profile import-brave --list",
-                    "gembridge profile import-brave work --from 'Profile 2' --type paid --default",
                 ),
             ),
             "completions show": HelpMeta(

@@ -15,10 +15,10 @@ All default tests pass offline — Playwright and HTTP are mocked; live tests ar
 ## Architecture
 
 1. `cli.py` — Typer root app (`ask`, `login`, `status`, `doctor`, `schema`, `profile`, `completions`) and `main()` console entry with structured stderr error handling and exit codes `0/1/2/3/4`.
-2. `cli_profile.py` — `profile` subcommand group (`add`, `list`, `use`, `remove` with `--dry-run`/`--yes`).
+2. `cli_profile.py` — `profile` subcommand group (`add`, `list`, `show`, `use`, `remove` with `--dry-run`/`--yes`).
 3. `cli_catalog.py` & `cli_help.py` — Command metadata catalog, plain-text `full` help, Rich `compact` help, and `--help-json` rendering.
 4. `config.py` — Pydantic v2 config & profile models stored under `GEMBRIDGE_CONFIG_DIR` (or platformdirs default).
-5. `backend.py` & `selectors.py` — Playwright persistent-context Gemini Web driver and DOM selectors.
+5. `backend.py`, `browser_cdp.py` & `selectors.py` — Standalone Chrome/Chromium/Brave subprocess + Playwright CDP attach (`connect_over_cdp`) and DOM selectors.
 6. `runner.py` & `prompt.py` — Prompt loading/repo context assembly and execution orchestration with pool slot acquisition.
 7. `pool.py` & `locking.py` — Profile pool selection (`paid`/`free` tiers) and file-backed concurrency locks.
 8. `proxy.py` & `timezone.py` — Proxy URL normalization/validation and IP-based timezone detection with caching.

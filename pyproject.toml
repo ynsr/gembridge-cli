@@ -1,7 +1,7 @@
 [project]
 name = "gembridge"
 dynamic = ["version"]
-description = "Human-first, agent-capable CLI for gemini.google.com via persistent Chromium."
+description = "Human-first, agent-capable CLI for gemini.google.com via standalone Chromium + CDP."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.12"
@@ -10,11 +10,8 @@ dependencies = [
     "httpx[socks]>=0.28",
     "platformdirs>=4",
     "playwright>=1.49",
-    "prompt-toolkit>=3.0.53,<4",
     "pydantic>=2.12,<3",
-    "questionary==2.1.1",
     "rich>=13.9",
-    "tenacity>=9",
     "tomli-w>=1.0",
     "typer==0.27.2",
 ]

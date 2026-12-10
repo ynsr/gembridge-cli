@@ -1,6 +1,6 @@
 # gembridge
 
-CLI bridge to Gemini Web (`gemini.google.com`) via persistent Playwright Chromium, with proxy, timezone, and profile pool support.
+CLI bridge to Gemini Web (`gemini.google.com`) via a standalone Chrome/Chromium/Brave process controlled over loopback CDP (`connect_over_cdp`), with standalone headed login (no CDP flags), mandatory proxy, and GeoIP timezone verification.
 
 ## Install
 
@@ -35,7 +35,7 @@ gembridge completions show bash                      # bash|zsh|fish (also insta
 - `status` — Inspect proxy, timezone, auth, and slot status (`--profile`/`-p`, `--type`/`--profile-type`/`--tier`, `--output`/`-o`, `--json`).
 - `doctor` — Run health checks (`--output`/`-o`, `--json`, `--refresh-timezone`).
 - `schema` — Emit JSON Schema for config and result types.
-- `profile` — Manage profiles (`add`, `list`, `use`, `remove`).
+- `profile` — Manage profiles (`add`, `list`, `show`, `use`, `remove`).
 - `completions` — Generate shell completion scripts (`show bash|zsh|fish`).
 
 ## Contract

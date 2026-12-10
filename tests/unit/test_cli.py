@@ -41,7 +41,7 @@ def test_profile_crud_and_csv_header(monkeypatch, tmp_path):
     # Empty profile list in CSV still emits header row
     res_csv = runner.invoke(app, ["profile", "list", "-o", "csv"])
     assert res_csv.exit_code == 0
-    assert res_csv.stdout.splitlines()[0] == "name,type,default_model,max_concurrency,enabled,user_data_dir"
+    assert res_csv.stdout.splitlines()[0] == "name,type,default_model,max_concurrency,enabled,user_data_dir,imported"
 
     # Add, show, use, dry-run remove, remove
     res_add = runner.invoke(app, ["profile", "add", "work", "--type", "paid", "--default", "--json"])
@@ -177,3 +177,27 @@ def test_profile_add_spec_aliases(monkeypatch, tmp_path):
     data = json.loads(res.stdout)
     assert data["name"] == "aliasprof"
     assert data["default"] is True
+
+
+def test_import_brave_removed_and_profile_list_flags_legacy_imported(monkeypatch, tmp_path):
+    from gembridge.config import add_profile
+
+    monkeypatch.setenv("GEMBRIDGE_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("GEMBRIDGE_DATA_DIR", str(tmp_path / "data"))
+
+    res_removed = runner.invoke(app, ["profile", "import-brave", "--list"])
+    assert res_removed.exit_code != 0
+
+    add_profile("fresh", "paid")
+    add_profile(
+        "legacy-brave",
+        "paid",
+        browser_binary="/usr/bin/brave-browser",
+        password_store="auto",
+    )
+
+    res_list = runner.invoke(app, ["profile", "list", "--json"])
+    assert res_list.exit_code == 0
+    rows = {row["name"]: row for row in json.loads(res_list.stdout)}
+    assert rows["fresh"]["imported"] is False
+    assert rows["legacy-brave"]["imported"] is True
