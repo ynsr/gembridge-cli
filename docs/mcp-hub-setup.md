@@ -128,12 +128,12 @@ Review the per-field report (`task_mode_button`, `composer`, `send_button`, `mod
 #### T3 — Approval Cards (`always_allow`, `manual`, fail-closed)
 1. Run a read-only prompt with `--approval-mode manual`:
    ```bash
-   gmd ask --profile <dev-profile> --repo ~/projects/gembridge-cli --approval-mode manual "List top-level files using Gembridge."
+   gmd ask --profile <dev-profile> --repo ~/projects/gemdelegate --approval-mode manual "List top-level files using Gembridge."
    ```
    - **Pass criteria:** Browser stays visible and waits on the approval card; human clicks allow; task completes; `state_dir()/approvals_audit.jsonl` logs `wait_manual`.
 2. Run a second prompt with default `--approval-mode always_allow`:
    ```bash
-   gmd ask --profile <dev-profile> --repo ~/projects/gembridge-cli --approval-mode always_allow --json "Read pyproject.toml version using Gembridge."
+   gmd ask --profile <dev-profile> --repo ~/projects/gemdelegate --approval-mode always_allow --json "Read pyproject.toml version using Gembridge."
    ```
    - **Pass criteria:** Card is clicked automatically after `click_delay_ms`, `approvals_audit.jsonl` records `click_always` for `Gembridge`, and `result.status == "ok"`.
 

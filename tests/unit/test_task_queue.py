@@ -22,7 +22,7 @@ from gemdelegate.task_queue import (
 
 def test_enqueue_claim_report_lifecycle_and_permissions(tmp_path):
     projects = tmp_path / "projects"
-    repo = projects / "personal" / "gembridge-cli"
+    repo = projects / "personal" / "gemdelegate"
     repo.mkdir(parents=True)
 
     rec = enqueue_task(
@@ -34,7 +34,7 @@ def test_enqueue_claim_report_lifecycle_and_permissions(tmp_path):
     )
     assert rec.status == "pending"
     assert rec.workspace_matched is True
-    assert rec.workspace_hint == "personal/gembridge-cli"
+    assert rec.workspace_hint == "personal/gemdelegate"
     assert read_task_report(rec.task_id) is None
 
     task_dir = tmp_path / "state" / "tasks"
