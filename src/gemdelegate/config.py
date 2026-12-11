@@ -115,6 +115,11 @@ class McpConfig(pydantic.BaseModel):
     workspace_roots: dict[str, str] = pydantic.Field(
         default_factory=lambda: {"": "~/projects", "@dev": "~/dev"}
     )
+    nudge_enabled: bool = True
+    nudge_wait_s: float = 30.0
+    acceptance_timeout_s: float = 120.0
+    acceptance_retries: int = 1
+    tunnel_url: str = ""
 
     @pydantic.field_validator("task_ttl_s")
     @classmethod
@@ -129,6 +134,32 @@ class McpConfig(pydantic.BaseModel):
         if v < 1024 or v > 46_000:
             raise ValueError("max_prompt_bytes must be between 1024 and 46000")
         return v
+
+    @pydantic.field_validator("nudge_wait_s")
+    @classmethod
+    def _non_negative_nudge_wait(cls, v: float) -> float:
+        if v < 0:
+            raise ValueError("nudge_wait_s must be >= 0")
+        return v
+
+    @pydantic.field_validator("acceptance_timeout_s")
+    @classmethod
+    def _positive_acceptance_timeout(cls, v: float) -> float:
+        if v <= 0:
+            raise ValueError("acceptance_timeout_s must be > 0")
+        return v
+
+    @pydantic.field_validator("acceptance_retries")
+    @classmethod
+    def _non_negative_acceptance_retries(cls, v: int) -> int:
+        if v < 0:
+            raise ValueError("acceptance_retries must be >= 0")
+        return v
+
+    @pydantic.field_validator("tunnel_url")
+    @classmethod
+    def _strip_tunnel_url(cls, v: str) -> str:
+        return v.strip()
 
 
 class ApprovalsConfig(pydantic.BaseModel):

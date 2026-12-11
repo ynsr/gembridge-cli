@@ -27,21 +27,29 @@ _DEFAULTS = SelectorSet(
         'rich-textarea div[contenteditable="true"]',
         'div[contenteditable="true"][role="textbox"]',
         'textarea[aria-label*="Enter a prompt"]',
+        'div.ql-editor[contenteditable="true"]',
+        "rich-textarea .ql-editor",
     ),
     send_button=(
         'button[aria-label*="Send message"]',
         'button[aria-label*="Send"]',
         'button[data-test-id="send-button"]',
+        "button.send-button",
+        'button[aria-label*="Submit"]',
     ),
     model_picker_button=(
         'button[data-test-id="bard-mode-menu-button"]',
         'button[aria-label*="model"]',
         "bard-mode-switcher button",
+        'button[aria-label*="mode"]',
+        'button[data-test-id*="model"]',
     ),
     model_option=(
         '[role="menuitemradio"]',
         '[role="menuitem"]',
         "mat-option",
+        '[role="option"]',
+        'button[role="menuitemradio"]',
     ),
     response_container=(
         "model-response message-content",
@@ -52,6 +60,7 @@ _DEFAULTS = SelectorSet(
         'button[aria-label*="Stop response"]',
         'button[aria-label*="Stop generating"]',
         'button[data-test-id="stop-button"]',
+        'button[aria-label*="Stop"]',
     ),
     sign_in_indicator=(
         'a[aria-label*="Sign in"]',

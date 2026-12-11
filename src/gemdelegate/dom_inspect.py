@@ -25,9 +25,17 @@ IDENTITY_SELECTORS: tuple[str, ...] = (
     'a[href*="accounts.google.com"]',
     'button[aria-label*="@"]',
     "[data-email]",
+    'a[aria-label*="Google Account"]',
+    'button[aria-label*="Google Account"]',
 )
 IDENTITY_FIELD = "account_identity"
-CONFIG_FIELDS: tuple[str, ...] = ("task_mode_button", "composer", "send_button", "model_picker_button")
+CONFIG_FIELDS: tuple[str, ...] = (
+    "task_mode_button",
+    "composer",
+    "send_button",
+    "model_picker_button",
+    "stop_button",
+)
 ALL_FIELDS: tuple[str, ...] = (*CONFIG_FIELDS, IDENTITY_FIELD)
 TOP_N = 3
 
@@ -367,6 +375,8 @@ def _is_field(name: str, n: Node) -> bool:
             any(k in blob for k in ("model", "mode-menu", "mode menu"))
             or any(k in hosts for k in ("mode-switcher", "model-picker"))
         )
+    if name == "stop_button":
+        return _clickable(n) and "stop" in blob
     return any("[email]" in v for k, v in n.attrs.items() if k in {"aria-label", "title", "data-email"}) or (
         n.tag == "a" and "accounts.google.com" in n.attrs.get("href", "")
     )
