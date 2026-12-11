@@ -16,6 +16,7 @@ from .browser_cdp import check_brave_fingerprinting_note, resolve_browser_binary
 from .config import Config, ProfileConfig, resolve_profile_dir
 from .errors import GemdelegateError
 from .proxy import redact_proxy_url, resolve_proxy_url, verify_proxy_running
+from .setup_mcp import default_antigravity_mcp_config
 from .task_queue import check_gembridge_health
 from .timezone import resolve_expected_country, resolve_expected_timezone, verify_timezone
 
@@ -110,7 +111,12 @@ def _check_profile_permissions(cfg: Config) -> dict[str, Any]:
 
 
 def _check_mcp_registration(mcp_config_path: Path | None = None) -> dict[str, Any]:
-    path = mcp_config_path or (Path.home() / ".gembridge" / "mcp_config.json")
+    if mcp_config_path is not None:
+        path = mcp_config_path
+    else:
+        primary = default_antigravity_mcp_config()
+        fallback = Path.home() / ".gembridge" / "mcp_config.json"
+        path = primary if (primary.exists() or not fallback.is_file()) else fallback
     if not path.is_file():
         return _make_check(
             "mcp_registration",
@@ -135,7 +141,9 @@ def _check_mcp_registration(mcp_config_path: Path | None = None) -> dict[str, An
             return _make_check("mcp_registration", "pass", f"gemdelegate registered in {path}")
         if isinstance(val, dict):
             cmd = str(val.get("command", "")).lower()
-            args_str = " ".join(str(a).lower() for a in (val.get("args") or []) if isinstance(val.get("args"), list))
+            raw_args = val.get("args")
+            args_list = raw_args if isinstance(raw_args, list) else []
+            args_str = " ".join(str(a).lower() for a in args_list)
             if "gemdelegate" in cmd or "gmd" in cmd or "mcp-stdio" in args_str:
                 return _make_check("mcp_registration", "pass", f"gemdelegate registered in {path}")
     return _make_check(

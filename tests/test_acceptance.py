@@ -18,9 +18,10 @@ from gemdelegate.acceptance import (
 )
 from gemdelegate.backend import AskResponse, GeminiBackend
 from gemdelegate.cli import app
-from gemdelegate.config import Config, ProfileConfig
-from gemdelegate.errors import EXIT_ACCEPTANCE_FAILED
+from gemdelegate.config import Config, ProfileConfig, resolve_profile_dir
+from gemdelegate.errors import EXIT_ACCEPTANCE_FAILED, EXIT_PARTIAL, EXIT_RATE_LIMITED, GemdelegateError
 from gemdelegate.runner import AskResult, execute_ask
+from gemdelegate.safety import read_halt_state
 from gemdelegate.task_queue import _read_record, _task_paths, report_task_done
 
 
@@ -307,3 +308,143 @@ def test_cli_ask_exits_8_on_acceptance_failed(monkeypatch: pytest.MonkeyPatch) -
     runner = CliRunner()
     res = runner.invoke(app, ["ask", "Fix it", "--acceptance", "pytest", "--json"])
     assert res.exit_code == EXIT_ACCEPTANCE_FAILED == 8
+
+
+@pytest.mark.parametrize("bad_timeout", [0.0, -1.5, float("nan")])
+def test_execute_ask_rejects_non_positive_acceptance_timeout_before_asking(
+    bad_timeout: float, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _make_cfg(tmp_path, monkeypatch)
+    geo, hub = _ok_transports()
+    be = _FakeBackend()
+
+    with pytest.raises(GemdelegateError) as exc_info:
+        execute_ask(
+            cfg,
+            prompt_arg="Implement feature",
+            repo_path=tmp_path,
+            cli_timezone="UTC",
+            acceptance=[f"{sys.executable} -c 'print(\"pass\")'"],
+            acceptance_timeout_s=bad_timeout,
+            backend=be,
+            geoip_transport=geo,
+            hub_transport=hub,
+        )
+    assert exc_info.value.code == "INVALID_INPUT"
+    assert "acceptance_timeout_s must be > 0" in exc_info.value.message
+    assert len(be.calls) == 0
+
+
+def test_execute_ask_acceptance_retry_halts_profile_and_handles_partial_stream(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GEMDELEGATE_DATA_DIR", str(tmp_path / "data"))
+    cfg = _make_cfg(tmp_path, monkeypatch)
+    geo, hub = _ok_transports()
+    pdir = resolve_profile_dir("work", cfg.profiles["work"])
+
+    class _RetryFailBackend(_FakeBackend):
+        def __init__(self, error: GemdelegateError, *, emit_chunk_on_retry: bool = False) -> None:
+            super().__init__()
+            self._error = error
+            self._emit_chunk_on_retry = emit_chunk_on_retry
+
+        async def ask(self, **kwargs: Any) -> AskResponse:
+            if len(self.calls) == 1:
+                self.calls.append(kwargs)
+                if self._emit_chunk_on_retry and kwargs.get("on_delta") is not None:
+                    kwargs["on_delta"]("partial retry output")
+                raise self._error
+            return await super().ask(**kwargs)
+
+    close_calls: list[Path] = []
+    monkeypatch.setattr(
+        "gemdelegate.browser_cdp.close_profile_browser",
+        lambda profile_dir: close_calls.append(profile_dir) or True,
+    )
+
+    be_rate_limited = _RetryFailBackend(
+        GemdelegateError("RATE_LIMITED", "HTTP 429 during retry", "wait and retry")
+    )
+    with pytest.raises(GemdelegateError) as exc_info:
+        execute_ask(
+            cfg,
+            prompt_arg="Fix bug",
+            repo_path=tmp_path,
+            cli_timezone="UTC",
+            acceptance=[f"{sys.executable} -c 'import sys; sys.exit(1)'"],
+            acceptance_retries=1,
+            backend=be_rate_limited,
+            geoip_transport=geo,
+            hub_transport=hub,
+        )
+    assert exc_info.value.code == "RATE_LIMITED"
+    assert exc_info.value.exit_code == EXIT_RATE_LIMITED
+    assert len(be_rate_limited.calls) == 2
+    assert close_calls == [pdir]
+    halt_state = read_halt_state(pdir)
+    assert halt_state is not None
+    assert halt_state.code == "RATE_LIMITED"
+    assert halt_state.profile == "work"
+
+    # Clear halt state and verify mid-stream failure on retry also halts AND promotes to PARTIAL_RESPONSE (exit 4)
+    from gemdelegate.safety import clear_halt_state
+
+    clear_halt_state(pdir)
+    close_calls.clear()
+    geo2, hub2 = _ok_transports()
+    be_partial_verify = _RetryFailBackend(
+        GemdelegateError("VERIFICATION_REQUIRED", "captcha challenge", "solve manually"),
+        emit_chunk_on_retry=True,
+    )
+    deltas: list[str] = []
+    with pytest.raises(GemdelegateError) as exc_partial:
+        execute_ask(
+            cfg,
+            prompt_arg="Fix bug",
+            repo_path=tmp_path,
+            cli_timezone="UTC",
+            acceptance=[f"{sys.executable} -c 'import sys; sys.exit(1)'"],
+            acceptance_retries=1,
+            backend=be_partial_verify,
+            geoip_transport=geo2,
+            hub_transport=hub2,
+            on_delta=deltas.append,
+        )
+    assert exc_partial.value.code == "PARTIAL_RESPONSE"
+    assert exc_partial.value.exit_code == EXIT_PARTIAL
+    assert deltas == ["partial retry output"]
+    assert close_calls == [pdir]
+    halt_state2 = read_halt_state(pdir)
+    assert halt_state2 is not None
+    assert halt_state2.code == "VERIFICATION_REQUIRED"
+
+
+def test_execute_ask_acceptance_retry_unreported_returns_completed_unreported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _make_cfg(tmp_path, monkeypatch)
+    geo, hub = _ok_transports()
+
+    class _RetryUnreportedBackend(_FakeBackend):
+        async def ask(self, **kwargs: Any) -> AskResponse:
+            if len(self.calls) == 1:
+                self.calls.append(kwargs)
+                return AskResponse(response="unreported retry", model="Pro", chat_url=self._chat_url)
+            return await super().ask(**kwargs)
+
+    res = execute_ask(
+        cfg,
+        prompt_arg="Fix bug",
+        repo_path=tmp_path,
+        cli_timezone="UTC",
+        acceptance=[f"{sys.executable} -c 'import sys; sys.exit(1)'"],
+        acceptance_retries=1,
+        backend=_RetryUnreportedBackend(),
+        geoip_transport=geo,
+        hub_transport=hub,
+    )
+    assert res.status == "completed_unreported"
+    assert res.acceptance_passed is False
+    assert res.acceptance_attempts == 1
+    assert res.reply_excerpt == "unreported retry"

@@ -182,3 +182,83 @@ def test_cli_web_model_alias():
     res = runner.invoke(app, ["ask", "--help"])
     assert res.exit_code == 0
     assert "--web-model" in res.output
+
+
+def test_select_model_rejects_lower_priority_candidate_still_shown():
+    be = PlaywrightBackend()
+
+    class _FakeBtn:
+        def __init__(self, label: str) -> None:
+            self._label = label
+
+        async def click(self) -> None:
+            return None
+
+        async def inner_text(self) -> str:
+            return self._label
+
+        async def get_attribute(self, name: str) -> str | None:
+            return None
+
+    class _FakeOption:
+        def __init__(self, text: str, *, aria_disabled: str | None = None) -> None:
+            self._text = text
+            self._aria_disabled = aria_disabled
+            self.clicked = False
+
+        async def inner_text(self) -> str:
+            return self._text
+
+        async def get_attribute(self, name: str) -> str | None:
+            return self._aria_disabled if name == "aria-disabled" else None
+
+        async def click(self) -> None:
+            self.clicked = True
+            # Intentionally do NOT update picker button label (simulates failed UI switch)
+
+    class _FakeOptionList:
+        def __init__(self, items: list[_FakeOption]) -> None:
+            self._items = items
+
+        async def count(self) -> int:
+            return len(self._items)
+
+        def nth(self, idx: int) -> _FakeOption:
+            return self._items[idx]
+
+    class _FakePage:
+        def __init__(self, shown: str, opts: list[_FakeOption]) -> None:
+            self.btn = _FakeBtn(shown)
+            self.opts = opts
+
+        def locator(self, sel: str) -> _FakeOptionList:
+            if sel == be.selectors.model_option[0]:
+                return _FakeOptionList(self.opts)
+            return _FakeOptionList([])
+
+    async def _first_vis(page: Any, selectors: tuple[str, ...], timeout_ms: int = 3000) -> Any:
+        if selectors == be.selectors.model_picker_button:
+            return page.btn
+        return page.opts[0] if page.opts else None
+
+    be._first_visible = _first_vis  # type: ignore[method-assign]
+
+    # Clicking higher-priority "Pro" while picker still shows lower-priority "Fast" MUST fail closed
+    opt_pro = _FakeOption("Pro")
+    opt_fast = _FakeOption("Fast")
+    page1 = _FakePage("Fast", [opt_pro, opt_fast])
+    with pytest.raises(GemdelegateError) as exc1:
+        asyncio.run(be._select_model(page1, "Pro, Fast", verify_timeout_s=0.03, verify_poll_s=0.005))
+    assert opt_pro.clicked is True
+    assert exc1.value.code == "GATE_MISMATCH"
+    assert exc1.value.exit_code == EXIT_GATE_MISMATCH == 13
+
+    # Clicking "Pro Thinking" while picker still shows disabled "Pro" MUST also fail closed
+    opt_pro_dis = _FakeOption("Pro", aria_disabled="true")
+    opt_pro_think = _FakeOption("Pro Thinking")
+    page2 = _FakePage("Pro", [opt_pro_dis, opt_pro_think])
+    with pytest.raises(GemdelegateError) as exc2:
+        asyncio.run(be._select_model(page2, "Pro, Pro Thinking", verify_timeout_s=0.03, verify_poll_s=0.005))
+    assert opt_pro_think.clicked is True
+    assert exc2.value.code == "GATE_MISMATCH"
+    assert exc2.value.exit_code == EXIT_GATE_MISMATCH == 13

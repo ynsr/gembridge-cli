@@ -357,7 +357,7 @@ class PlaywrightBackend(GeminiBackend):
                 f"no selectable model matched {candidates!r} (available: {available})",
                 "pass a valid --model/--web-model or omit to use Gemini's default",
             )
-        chosen_item, _chosen_label, _ = collected[matched_idx]
+        chosen_item, chosen_label, _ = collected[matched_idx]
         await chosen_item.click()
         deadline, label = time.monotonic() + max(verify_timeout_s, 0.0), ""
         while True:
@@ -374,14 +374,14 @@ class PlaywrightBackend(GeminiBackend):
                     with contextlib.suppress(Exception):
                         aria_label = await verified.get_attribute("aria-label") or ""
             label = extract_picker_model_label(inner_text, aria_label)
-            if label and match_model_candidate(candidates, [(label, True)]) is not None:
+            if label and match_model_candidate([chosen_label], [(label, True)]) is not None:
                 return
             if time.monotonic() >= deadline:
                 break
             await asyncio.sleep(verify_poll_s)
         raise GemdelegateError(
             "GATE_MISMATCH",
-            f"model selection verification failed: expected {candidates!r}, picker shows {label!r}",
+            f"model selection verification failed: expected {chosen_label!r}, picker shows {label!r}",
             "pass a valid --model/--web-model or omit to use Gemini's default",
         )
 
@@ -502,20 +502,23 @@ class PlaywrightBackend(GeminiBackend):
                         if stability.observe(emitted, busy=busy, now=time.monotonic()):
                             if nudge_prompt and not nudged:
                                 pre_nudge_reply = emitted
-                                before_count, _ = await snapshot_responses(page, self.selectors.response_container)
                                 nudge_composer = await self._first_visible(
                                     page, self.selectors.composer, timeout_ms=5000
                                 )
-                                if nudge_composer is not None:
-                                    await nudge_composer.click()
-                                    await nudge_composer.fill(nudge_prompt)
-                                    nudge_send = await self._first_visible(
-                                        page, self.selectors.send_button, timeout_ms=3000
+                                if nudge_composer is None:
+                                    return AskResponse(
+                                        response=pre_nudge_reply.strip(), model=model, chat_url=page.url
                                     )
-                                    if nudge_send is not None:
-                                        await nudge_send.click()
-                                    else:
-                                        await nudge_composer.press("Enter")
+                                before_count, _ = await snapshot_responses(page, self.selectors.response_container)
+                                await nudge_composer.click()
+                                await nudge_composer.fill(nudge_prompt)
+                                nudge_send = await self._first_visible(
+                                    page, self.selectors.send_button, timeout_ms=3000
+                                )
+                                if nudge_send is not None:
+                                    await nudge_send.click()
+                                else:
+                                    await nudge_composer.press("Enter")
                                 nudged = True
                                 stability.reset()
                                 emitted = ""

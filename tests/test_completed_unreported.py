@@ -301,3 +301,159 @@ def test_playwright_backend_sends_single_nudge_then_reports(
     )
     assert ans.response == "Reported after nudge"
     assert fake_page.filled == ["initial wakeup", "Please call gmd__report_task_done now."]
+
+
+def test_playwright_backend_missing_nudge_composer_returns_immediately_without_sleeping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When composer disappears before MCP nudge, return pre_nudge_reply immediately without sleeping nudge_wait_s."""
+
+    class _FakeLocator:
+        def __init__(self, *, visible: bool = True, fill_log: list[str] | None = None) -> None:
+            self._visible = visible
+            self._fill_log = fill_log
+
+        @property
+        def first(self) -> _FakeLocator:
+            return self
+
+        async def wait_for(self, state: str = "visible", timeout: int = 1000) -> None:
+            if not self._visible:
+                raise RuntimeError("not visible")
+
+        async def is_visible(self) -> bool:
+            return self._visible
+
+        async def click(self) -> None:
+            return None
+
+        async def fill(self, value: str) -> None:
+            if self._fill_log is not None:
+                self._fill_log.append(value)
+
+        async def press(self, key: str) -> None:
+            return None
+
+    class _FakePage:
+        def __init__(self) -> None:
+            self.url = "https://gemini.google.com/app/test-no-composer"
+            self.filled: list[str] = []
+
+        async def goto(self, url: str, **kwargs: Any) -> None:
+            return None
+
+        def locator(self, sel: str) -> _FakeLocator:
+            # Composer is only visible until the initial prompt has been filled
+            if (
+                not self.filled
+                and ("composer" in sel or "contenteditable" in sel or "textbox" in sel or "rich-textarea" in sel)
+            ):
+                return _FakeLocator(visible=True, fill_log=self.filled)
+            return _FakeLocator(visible=False)
+
+    class _FakeBrowser:
+        contexts: list[Any] = []
+
+        async def close(self) -> None:
+            return None
+
+    fake_page = _FakePage()
+    fake_browser = _FakeBrowser()
+
+    class _FakeChromium:
+        executable_path = "/usr/bin/chromium"
+
+        async def connect_over_cdp(self, ws_url: str) -> _FakeBrowser:
+            return fake_browser
+
+    class _FakePW:
+        chromium = _FakeChromium()
+
+        async def __aenter__(self) -> _FakePW:
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+    import playwright.async_api
+
+    monkeypatch.setattr(playwright.async_api, "async_playwright", lambda: _FakePW())
+    monkeypatch.setattr("gemdelegate.backend.resolve_browser_binary", lambda *a, **kw: "/usr/bin/chromium")
+    monkeypatch.setattr(
+        "gemdelegate.backend.ensure_cdp_browser",
+        lambda *a, **kw: type("Meta", (), {"ws_url": "ws://127.0.0.1:9222/devtools/browser/1"})(),
+    )
+    monkeypatch.setattr("gemdelegate.backend.ensure_task_mode", lambda *a, **kw: asyncio.sleep(0))
+
+    async def _snap(*a: Any, **kw: Any) -> tuple[int, str]:
+        return (0, "")
+
+    async def _read_resp(*a: Any, **kw: Any) -> str | None:
+        return "  Pre-nudge final answer  "
+
+    monkeypatch.setattr("gemdelegate.backend.snapshot_responses", _snap)
+    monkeypatch.setattr("gemdelegate.backend.read_new_response", _read_resp)
+
+    be = PlaywrightBackend()
+
+    async def _acquire(*a: Any, **kw: Any) -> tuple[_FakePage, bool]:
+        return (fake_page, False)
+
+    async def _noop(*a: Any, **kw: Any) -> None:
+        return None
+
+    monkeypatch.setattr(be, "_acquire_page", _acquire)
+    monkeypatch.setattr(be, "_verify_page_identity", _noop)
+    monkeypatch.setattr(be, "_check_page_state", _noop)
+
+    nudge_composer_missed = False
+    orig_first_visible = be._first_visible
+
+    async def _tracking_first_visible(page: Any, selectors: tuple[str, ...], timeout_ms: int = 3000) -> Any:
+        nonlocal nudge_composer_missed
+        res = await orig_first_visible(page, selectors, timeout_ms=timeout_ms)
+        if selectors == be.selectors.composer and fake_page.filled and res is None:
+            nudge_composer_missed = True
+        return res
+
+    monkeypatch.setattr(be, "_first_visible", _tracking_first_visible)
+
+    now_box = [100.0]
+
+    def _fake_monotonic() -> float:
+        now_box[0] += 2.5
+        return now_box[0]
+
+    monkeypatch.setattr("gemdelegate.backend.time.monotonic", _fake_monotonic)
+
+    polls_after_miss = 0
+
+    def _on_poll() -> AskResponse | None:
+        nonlocal polls_after_miss
+        if nudge_composer_missed:
+            polls_after_miss += 1
+        return None
+
+    ans = asyncio.run(
+        be.ask(
+            prompt="initial wakeup",
+            profile_dir=tmp_path,
+            proxy_url="socks5://127.0.0.1:20170",
+            timezone="America/New_York",
+            model=None,
+            chat_url=None,
+            timeout_s=60.0,
+            poll_interval_ms=1,
+            settle_ms=10,
+            headed=True,
+            max_concurrency=1,
+            on_poll=_on_poll,
+            nudge_prompt="Please call gmd__report_task_done now.",
+            nudge_wait_s=120.0,
+        )
+    )
+    assert nudge_composer_missed is True
+    assert polls_after_miss == 0
+    assert ans.response == "Pre-nudge final answer"
+    assert ans.chat_url == "https://gemini.google.com/app/test-no-composer"
+    assert fake_page.filled == ["initial wakeup"]

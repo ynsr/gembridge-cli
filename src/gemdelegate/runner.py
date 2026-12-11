@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import math
 import os
 import sys
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple, TextIO
 
@@ -21,7 +23,7 @@ from .errors import GemdelegateError
 from .locking import active_slot_count
 from .model_match import excerpt_text
 from .pacing import enforce_pacing, record_prompt_sent
-from .pool import resolve_and_acquire_profile, resolve_profile_for_status
+from .pool import AcquiredProfile, resolve_and_acquire_profile, resolve_profile_for_status
 from .prompt import prepare_prompt
 from .proxy import redact_proxy_url, resolve_proxy_url, verify_proxy_running
 from .safety import HALT_ERROR_CODES, halt_profile
@@ -85,6 +87,184 @@ def _utc_iso() -> str:
     return datetime.datetime.now(datetime.UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+@dataclass(frozen=True)
+class _TurnContext:
+    cfg: Config
+    be: GeminiBackend
+    acquired: AcquiredProfile
+    proxy_url: str
+    active_tz: str
+    model: str | None
+    timeout_s: float | None
+    use_headed: bool
+    tracker: ApprovalTracker
+    use_mcp: bool
+    no_nudge: bool
+    repo_path: str | None
+    dump_dom: Path | None
+    on_delta: Callable[[str], None] | None
+    t0: float
+
+
+def _run_turn(
+    ctx: _TurnContext,
+    *,
+    raw_prompt: str,
+    dom_prompt: str,
+    turn_chat_url: str | None,
+    fallback_chat_url: str = "",
+    is_continuation: bool = False,
+    include_mention: bool = True,
+    warn_workspace: bool = False,
+) -> AskResult:
+    """Execute one Gemini turn (MCP task enqueue/poll/nudge or DOM fallback) with halt & partial-stream handling."""
+    emitted_any = False
+
+    def _delta_wrapper(chunk: str) -> None:
+        nonlocal emitted_any
+        if chunk:
+            emitted_any = True
+            assert ctx.on_delta is not None
+            ctx.on_delta(chunk)
+
+    delta_cb: Callable[[str], None] | None = _delta_wrapper if ctx.on_delta is not None else None
+    task: TaskRecord | None = None
+    reported: TaskReport | None = None
+    prompt_to_send = dom_prompt
+    on_poll_cb: Callable[[], AskResponse | None] | None = None
+    nudge_prompt: str | None = None
+    nudge_wait_s = 0.0
+
+    if ctx.use_mcp:
+        repo_p = Path(ctx.repo_path) if ctx.repo_path else None
+        task = enqueue_task(
+            raw_prompt,
+            repo_path=repo_p,
+            workspace_roots=ctx.cfg.mcp.workspace_roots,
+            ttl_s=ctx.cfg.mcp.task_ttl_s,
+            max_prompt_bytes=ctx.cfg.mcp.max_prompt_bytes,
+        )
+        if warn_workspace and repo_p is not None and not task.workspace_matched:
+            print(
+                f"warning: repo path {repo_p} is outside configured mcp.workspace_roots",
+                file=sys.stderr,
+            )
+        prompt_to_send = build_wakeup_prompt(
+            task.task_id, ctx.cfg.mcp.app_mention, include_mention=include_mention
+        )
+        if ctx.cfg.mcp.nudge_enabled and not ctx.no_nudge:
+            nudge_prompt = (
+                f"Please call {ctx.cfg.mcp.app_mention} gmd__report_task_done for task_id '{task.task_id}' "
+                "now with your outcome and summary."
+            )
+            nudge_wait_s = ctx.cfg.mcp.nudge_wait_s
+
+        def _poll_task() -> AskResponse | None:
+            nonlocal reported
+            assert task is not None
+            rep = read_task_report(task.task_id)
+            if rep is not None:
+                reported = rep
+                return AskResponse(response=rep.summary, model=ctx.model, chat_url=turn_chat_url or "")
+            return None
+
+        on_poll_cb = _poll_task
+
+    enforce_pacing(ctx.acquired.name, ctx.model, ctx.cfg.pacing)
+    record_prompt_sent(ctx.acquired.name, ctx.model)
+    try:
+        ans = asyncio.run(
+            ctx.be.ask(
+                prompt=prompt_to_send,
+                profile_dir=ctx.acquired.profile_dir,
+                proxy_url=ctx.proxy_url,
+                timezone=ctx.active_tz,
+                model=ctx.model,
+                chat_url=turn_chat_url,
+                timeout_s=ctx.timeout_s if ctx.timeout_s is not None else float(ctx.cfg.limits.timeout_s),
+                poll_interval_ms=ctx.cfg.limits.poll_interval_ms,
+                settle_ms=ctx.cfg.limits.settle_ms,
+                headed=ctx.use_headed,
+                max_concurrency=ctx.acquired.profile.max_concurrency,
+                browser_binary=ctx.acquired.profile.browser_binary,
+                extra_args=ctx.acquired.profile.extra_args,
+                password_store=ctx.acquired.profile.password_store,
+                forbidden_emails_sha256=ctx.cfg.forbidden_emails_sha256,
+                webrtc_js_patch=ctx.cfg.browser.webrtc_js_patch,
+                keep_alive=ctx.cfg.browser.keep_alive,
+                approval_tracker=ctx.tracker,
+                profile_name=ctx.acquired.name,
+                task_id=task.task_id if task is not None else None,
+                on_delta=delta_cb,
+                on_poll=on_poll_cb,
+                nudge_prompt=nudge_prompt,
+                nudge_wait_s=nudge_wait_s,
+                is_continuation=is_continuation,
+                **({"dump_dom_dir": ctx.dump_dom} if ctx.dump_dom is not None else {}),
+            )
+        )
+    except GemdelegateError as exc:
+        if exc.code in HALT_ERROR_CODES:
+            halt_profile(
+                ctx.acquired.profile_dir,
+                profile=ctx.acquired.name,
+                code=exc.code,
+                reason=exc.message,
+                close_browser=True,
+            )
+        if emitted_any:
+            raise GemdelegateError(
+                "PARTIAL_RESPONSE",
+                f"{exc.message} (partial stream emitted)",
+                exc.hint,
+            ) from exc
+        raise
+
+    elapsed_ms = int((time.monotonic() - ctx.t0) * 1000)
+    effective_url = ans.chat_url or fallback_chat_url
+    if is_continuable_chat_url(effective_url):
+        save_session(
+            ctx.acquired.name,
+            ctx.repo_path,
+            ChatSession(
+                chat_url=effective_url,
+                mentioned_app=(ctx.cfg.mcp.app_mention.strip() or "@Gembridge") if ctx.use_mcp else "",
+                task_mode=ctx.use_mcp,
+                model=ans.model or ctx.model,
+                updated_at=_utc_iso(),
+            ),
+        )
+    base = AskResult(
+        response=ans.response,
+        model=ans.model,
+        profile=ctx.acquired.name,
+        profile_type=ctx.acquired.profile.type,
+        chat_url=effective_url,
+        repo_path=ctx.repo_path,
+        elapsed_ms=elapsed_ms,
+        completed_at=_utc_iso(),
+        summary=ans.response,
+    )
+    if task is None:
+        return base
+    if reported is None:
+        reported = read_task_report(task.task_id)
+    if reported is None:
+        return base._replace(
+            status="completed_unreported",
+            task_id=task.task_id,
+            reply_excerpt=excerpt_text(ans.response),
+        )
+    return base._replace(
+        response=reported.summary,
+        outcome=reported.outcome,
+        task_id=task.task_id,
+        summary=reported.summary,
+        changed_files=tuple(reported.changed_files),
+        commands_run=tuple(reported.commands_run),
+    )
+
+
 def execute_ask(
     cfg: Config,
     *,
@@ -123,6 +303,12 @@ def execute_ask(
             "INVALID_INPUT",
             "--continue and --chat-url are mutually exclusive",
             "pass either --continue or --chat-url, not both",
+        )
+    if acceptance_timeout_s is not None and (math.isnan(acceptance_timeout_s) or acceptance_timeout_s <= 0):
+        raise GemdelegateError(
+            "INVALID_INPUT",
+            "acceptance_timeout_s must be > 0",
+            "pass a positive number of seconds to --acceptance-timeout",
         )
     prepared = prepare_prompt(
         prompt_arg,
@@ -170,23 +356,6 @@ def execute_ask(
         if on_start is not None:
             on_start(model, acquired.name, acquired.profile.type, prepared.repo_path)
 
-        emitted_any = False
-
-        def _delta_wrapper(chunk: str) -> None:
-            nonlocal emitted_any
-            if chunk:
-                emitted_any = True
-                assert on_delta is not None
-                on_delta(chunk)
-
-        delta_cb: Callable[[str], None] | None = _delta_wrapper if on_delta is not None else None
-
-        task: TaskRecord | None = None
-        reported: TaskReport | None = None
-        prompt_to_send = prepared.final_prompt
-        on_poll_cb: Callable[[], AskResponse | None] | None = None
-        nudge_prompt: str | None = None
-        nudge_wait_s = 0.0
         effective_chat_url = chat_url
         is_continuation = False
         include_mention = True
@@ -205,164 +374,34 @@ def execute_ask(
             if saved.mentioned_app and saved.mentioned_app.strip().lower() == expected_mention.lower():
                 include_mention = False
 
-        if use_mcp:
-            repo_p = Path(prepared.repo_path) if prepared.repo_path else None
-            task = enqueue_task(
-                prepared.raw_prompt,
-                repo_path=repo_p,
-                workspace_roots=cfg.mcp.workspace_roots,
-                ttl_s=cfg.mcp.task_ttl_s,
-                max_prompt_bytes=cfg.mcp.max_prompt_bytes,
-            )
-            if repo_p is not None and not task.workspace_matched:
-                print(
-                    f"warning: repo path {repo_p} is outside configured mcp.workspace_roots",
-                    file=sys.stderr,
-                )
-            prompt_to_send = build_wakeup_prompt(
-                task.task_id, cfg.mcp.app_mention, include_mention=include_mention
-            )
-            if cfg.mcp.nudge_enabled and not no_nudge:
-                nudge_prompt = (
-                    f"Please call {cfg.mcp.app_mention} gmd__report_task_done for task_id '{task.task_id}' "
-                    "now with your outcome and summary."
-                )
-                nudge_wait_s = cfg.mcp.nudge_wait_s
-
-            def _poll_task() -> AskResponse | None:
-                nonlocal reported
-                assert task is not None
-                rep = read_task_report(task.task_id)
-                if rep is not None:
-                    reported = rep
-                    return AskResponse(response=rep.summary, model=model, chat_url=effective_chat_url or "")
-                return None
-
-            on_poll_cb = _poll_task
-
         be = backend or PlaywrightBackend(cfg.selectors)
         tracker = ApprovalTracker(cfg.approvals, cli_override=approval_mode)
-        enforce_pacing(acquired.name, model, cfg.pacing)
-        record_prompt_sent(acquired.name, model)
-        try:
-            ans = asyncio.run(
-                be.ask(
-                    prompt=prompt_to_send,
-                    profile_dir=acquired.profile_dir,
-                    proxy_url=proxy_url,
-                    timezone=tz_res.active_tz,
-                    model=model,
-                    chat_url=effective_chat_url,
-                    timeout_s=timeout_s if timeout_s is not None else float(cfg.limits.timeout_s),
-                    poll_interval_ms=cfg.limits.poll_interval_ms,
-                    settle_ms=cfg.limits.settle_ms,
-                    headed=use_headed,
-                    max_concurrency=acquired.profile.max_concurrency,
-                    browser_binary=acquired.profile.browser_binary,
-                    extra_args=acquired.profile.extra_args,
-                    password_store=acquired.profile.password_store,
-                    forbidden_emails_sha256=cfg.forbidden_emails_sha256,
-                    webrtc_js_patch=cfg.browser.webrtc_js_patch,
-                    keep_alive=cfg.browser.keep_alive,
-                    approval_tracker=tracker,
-                    profile_name=acquired.name,
-                    task_id=task.task_id if task is not None else None,
-                    on_delta=delta_cb,
-                    on_poll=on_poll_cb,
-                    nudge_prompt=nudge_prompt,
-                    nudge_wait_s=nudge_wait_s,
-                    is_continuation=is_continuation,
-                    **({"dump_dom_dir": dump_dom} if dump_dom is not None else {}),
-                )
-            )
-        except GemdelegateError as exc:
-            if exc.code in HALT_ERROR_CODES:
-                halt_profile(
-                    acquired.profile_dir,
-                    profile=acquired.name,
-                    code=exc.code,
-                    reason=exc.message,
-                    close_browser=True,
-                )
-            if emitted_any:
-                raise GemdelegateError(
-                    "PARTIAL_RESPONSE",
-                    f"{exc.message} (partial stream emitted)",
-                    exc.hint,
-                ) from exc
-            raise
-
-        elapsed_ms = int((time.monotonic() - t0) * 1000)
-        if is_continuable_chat_url(ans.chat_url):
-            save_session(
-                acquired.name,
-                prepared.repo_path,
-                ChatSession(
-                    chat_url=ans.chat_url,
-                    mentioned_app=(cfg.mcp.app_mention.strip() or "@Gembridge") if use_mcp else "",
-                    task_mode=use_mcp,
-                    model=ans.model or model,
-                    updated_at=_utc_iso(),
-                ),
-            )
-        if task is not None:
-            if reported is None:
-                reported = read_task_report(task.task_id)
-            if reported is not None:
-                result = AskResult(
-                    response=reported.summary,
-                    model=ans.model,
-                    profile=acquired.name,
-                    profile_type=acquired.profile.type,
-                    chat_url=ans.chat_url,
-                    repo_path=prepared.repo_path,
-                    elapsed_ms=elapsed_ms,
-                    completed_at=_utc_iso(),
-                    status="ok",
-                    outcome=reported.outcome,
-                    task_id=task.task_id,
-                    summary=reported.summary,
-                    changed_files=tuple(reported.changed_files),
-                    commands_run=tuple(reported.commands_run),
-                    untrusted=True,
-                )
-            else:
-                return AskResult(
-                    response=ans.response,
-                    model=ans.model,
-                    profile=acquired.name,
-                    profile_type=acquired.profile.type,
-                    chat_url=ans.chat_url,
-                    repo_path=prepared.repo_path,
-                    elapsed_ms=elapsed_ms,
-                    completed_at=_utc_iso(),
-                    status="completed_unreported",
-                    outcome="completed",
-                    task_id=task.task_id,
-                    summary=ans.response,
-                    changed_files=(),
-                    commands_run=(),
-                    untrusted=True,
-                    reply_excerpt=excerpt_text(ans.response),
-                )
-        else:
-            result = AskResult(
-                response=ans.response,
-                model=ans.model,
-                profile=acquired.name,
-                profile_type=acquired.profile.type,
-                chat_url=ans.chat_url,
-                repo_path=prepared.repo_path,
-                elapsed_ms=elapsed_ms,
-                completed_at=_utc_iso(),
-                status="ok",
-                outcome="completed",
-                task_id=None,
-                summary=ans.response,
-                changed_files=(),
-                commands_run=(),
-                untrusted=True,
-            )
+        turn_ctx = _TurnContext(
+            cfg=cfg,
+            be=be,
+            acquired=acquired,
+            proxy_url=proxy_url,
+            active_tz=tz_res.active_tz,
+            model=model,
+            timeout_s=timeout_s,
+            use_headed=use_headed,
+            tracker=tracker,
+            use_mcp=use_mcp,
+            no_nudge=no_nudge,
+            repo_path=prepared.repo_path,
+            dump_dom=dump_dom,
+            on_delta=on_delta,
+            t0=t0,
+        )
+        result = _run_turn(
+            turn_ctx,
+            raw_prompt=prepared.raw_prompt,
+            dom_prompt=prepared.final_prompt,
+            turn_chat_url=effective_chat_url,
+            is_continuation=is_continuation,
+            include_mention=include_mention,
+            warn_workspace=True,
+        )
 
         if not acceptance or result.status != "ok":
             return result
@@ -395,125 +434,19 @@ def execute_ask(
                 attempt=attempts,
                 max_attempts=max_retries,
             )
-            retry_task: TaskRecord | None = None
-            retry_reported: TaskReport | None = None
-            retry_on_poll: Callable[[], AskResponse | None] | None = None
-            retry_nudge: str | None = None
-            retry_nudge_wait = 0.0
-            retry_chat_url = result.chat_url or effective_chat_url
-            if use_mcp:
-                repo_p = Path(prepared.repo_path) if prepared.repo_path else None
-                retry_task = enqueue_task(
-                    retry_prompt,
-                    repo_path=repo_p,
-                    workspace_roots=cfg.mcp.workspace_roots,
-                    ttl_s=cfg.mcp.task_ttl_s,
-                    max_prompt_bytes=cfg.mcp.max_prompt_bytes,
-                )
-                retry_prompt_to_send = build_wakeup_prompt(
-                    retry_task.task_id, cfg.mcp.app_mention, include_mention=False
-                )
-                if cfg.mcp.nudge_enabled and not no_nudge:
-                    retry_nudge = (
-                        f"Please call {cfg.mcp.app_mention} gmd__report_task_done for task_id '{retry_task.task_id}' "
-                        "now with your outcome and summary."
-                    )
-                    retry_nudge_wait = cfg.mcp.nudge_wait_s
-
-                def _poll_retry(
-                    _task: TaskRecord = retry_task,
-                    _chat_url: str | None = retry_chat_url,
-                ) -> AskResponse | None:
-                    nonlocal retry_reported
-                    rep = read_task_report(_task.task_id)
-                    if rep is not None:
-                        retry_reported = rep
-                        return AskResponse(response=rep.summary, model=model, chat_url=_chat_url or "")
-                    return None
-
-                retry_on_poll = _poll_retry
-            else:
-                retry_prompt_to_send = retry_prompt
-
-            enforce_pacing(acquired.name, model, cfg.pacing)
-            record_prompt_sent(acquired.name, model)
-            retry_ans = asyncio.run(
-                be.ask(
-                    prompt=retry_prompt_to_send,
-                    profile_dir=acquired.profile_dir,
-                    proxy_url=proxy_url,
-                    timezone=tz_res.active_tz,
-                    model=model,
-                    chat_url=retry_chat_url,
-                    timeout_s=timeout_s if timeout_s is not None else float(cfg.limits.timeout_s),
-                    poll_interval_ms=cfg.limits.poll_interval_ms,
-                    settle_ms=cfg.limits.settle_ms,
-                    headed=use_headed,
-                    max_concurrency=acquired.profile.max_concurrency,
-                    browser_binary=acquired.profile.browser_binary,
-                    extra_args=acquired.profile.extra_args,
-                    password_store=acquired.profile.password_store,
-                    forbidden_emails_sha256=cfg.forbidden_emails_sha256,
-                    webrtc_js_patch=cfg.browser.webrtc_js_patch,
-                    keep_alive=cfg.browser.keep_alive,
-                    approval_tracker=tracker,
-                    profile_name=acquired.name,
-                    task_id=retry_task.task_id if retry_task is not None else None,
-                    on_delta=delta_cb,
-                    on_poll=retry_on_poll,
-                    nudge_prompt=retry_nudge,
-                    nudge_wait_s=retry_nudge_wait,
-                    is_continuation=True,
-                    **({"dump_dom_dir": dump_dom} if dump_dom is not None else {}),
-                )
+            result = _run_turn(
+                turn_ctx,
+                raw_prompt=retry_prompt,
+                dom_prompt=retry_prompt,
+                turn_chat_url=result.chat_url or effective_chat_url,
+                fallback_chat_url=result.chat_url,
+                is_continuation=True,
+                include_mention=False,
             )
-            if retry_task is not None:
-                if retry_reported is None:
-                    retry_reported = read_task_report(retry_task.task_id)
-                if retry_reported is None:
-                    return AskResult(
-                        response=retry_ans.response,
-                        model=retry_ans.model,
-                        profile=acquired.name,
-                        profile_type=acquired.profile.type,
-                        chat_url=retry_ans.chat_url or result.chat_url,
-                        repo_path=prepared.repo_path,
-                        elapsed_ms=int((time.monotonic() - t0) * 1000),
-                        completed_at=_utc_iso(),
-                        status="completed_unreported",
-                        outcome="completed",
-                        task_id=retry_task.task_id,
-                        summary=retry_ans.response,
-                        changed_files=(),
-                        commands_run=(),
-                        untrusted=True,
-                        reply_excerpt=excerpt_text(retry_ans.response),
-                        acceptance_passed=False,
-                        acceptance_attempts=attempts,
-                    )
-                result = AskResult(
-                    response=retry_reported.summary,
-                    model=retry_ans.model,
-                    profile=acquired.name,
-                    profile_type=acquired.profile.type,
-                    chat_url=retry_ans.chat_url or result.chat_url,
-                    repo_path=prepared.repo_path,
-                    elapsed_ms=int((time.monotonic() - t0) * 1000),
-                    completed_at=_utc_iso(),
-                    status="ok",
-                    outcome=retry_reported.outcome,
-                    task_id=retry_task.task_id,
-                    summary=retry_reported.summary,
-                    changed_files=tuple(retry_reported.changed_files),
-                    commands_run=tuple(retry_reported.commands_run),
-                    untrusted=True,
-                )
-            else:
-                result = result._replace(
-                    response=retry_ans.response,
-                    model=retry_ans.model,
-                    chat_url=retry_ans.chat_url or result.chat_url,
-                    summary=retry_ans.response,
+            if result.status == "completed_unreported":
+                return result._replace(
+                    acceptance_passed=False,
+                    acceptance_attempts=attempts,
                 )
     finally:
         acquired.lease.release()

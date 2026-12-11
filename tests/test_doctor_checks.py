@@ -91,7 +91,8 @@ def test_check_tunnel_funnel_unreachable_warns_with_hint():
     transport = httpx.MockTransport(_fail)
     chk = _check_tunnel_funnel("https://example.ts.net/mcp", transport=transport)
     assert chk["name"] == "tunnel_funnel"
-    assert chk["status"] in ("warn", "fail")
+    assert chk["status"] == "warn"
+    assert chk["ok"] is True
     assert chk["hint"]
 
 
@@ -123,6 +124,49 @@ def test_check_mcp_registration_missing_entry_warns_with_hint(tmp_path):
     assert chk["status"] == "warn"
     assert chk["ok"] is True
     assert chk["hint"]
+
+
+def test_check_mcp_registration_defaults_to_antigravity_and_falls_back_to_gembridge(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    # Neither exists -> warns referencing default Antigravity path (~/.gemini/config/mcp_config.json)
+    missing_chk = _check_mcp_registration()
+    expected_primary = tmp_path / ".gemini" / "config" / "mcp_config.json"
+    assert missing_chk["status"] == "warn"
+    assert missing_chk["ok"] is True
+    assert str(expected_primary) in missing_chk["detail"]
+
+    # Fallback ~/.gembridge/mcp_config.json used when primary does not exist
+    fallback = tmp_path / ".gembridge" / "mcp_config.json"
+    fallback.parent.mkdir(parents=True, exist_ok=True)
+    fallback.write_text(
+        json.dumps({"mcpServers": {"custom": {"command": "/usr/bin/python", "args": ["mcp-stdio"]}}}),
+        encoding="utf-8",
+    )
+    fb_chk = _check_mcp_registration()
+    assert fb_chk["status"] == "pass"
+    assert str(fallback) in fb_chk["detail"]
+
+    # Primary ~/.gemini/config/mcp_config.json takes precedence over fallback
+    expected_primary.parent.mkdir(parents=True, exist_ok=True)
+    expected_primary.write_text(
+        json.dumps({"mcpServers": {"gmd": {"command": "/usr/bin/gmd", "args": ["mcp-stdio"]}}}),
+        encoding="utf-8",
+    )
+    primary_chk = _check_mcp_registration()
+    assert primary_chk["status"] == "pass"
+    assert str(expected_primary) in primary_chk["detail"]
+
+
+def test_check_mcp_registration_handles_non_list_args(tmp_path):
+    cfg_file = tmp_path / "mcp_config.json"
+    cfg_file.write_text(
+        json.dumps({"mcpServers": {"other": {"command": "python", "args": "mcp-stdio"}}}),
+        encoding="utf-8",
+    )
+    chk = _check_mcp_registration(cfg_file)
+    assert chk["status"] == "warn"
+    assert chk["ok"] is True
 
 
 def test_run_doctor_normalized_checks_and_non_english_ok(monkeypatch, tmp_path):

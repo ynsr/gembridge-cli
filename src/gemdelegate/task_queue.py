@@ -185,8 +185,6 @@ def claim_task(task_id: str, *, now: float | None = None) -> TaskRecord:
             raise ValueError(f"task {task_id!r} was cancelled")
         if ts > rec.expires_at:
             raise ValueError(f"task {task_id!r} has expired")
-        if rec.status == "cancelled":
-            raise ValueError(f"task {task_id!r} was cancelled")
         if rec.status == "claimed":
             raise ValueError(f"task {task_id!r} was already claimed (single-use)")
         if rec.status == "reported":
