@@ -316,7 +316,7 @@ def test_cli_help_budgets():
     assert len(root_res.stdout.splitlines()) <= 120
     assert len(root_res.stdout) <= 12_000
 
-    groups = [["profile"], ["browser"], ["completions"]]
+    groups = [["profile"], ["browser"], ["task"], ["completions"]]
     for grp in groups:
         res = runner.invoke(app, [*grp, "--help"])
         assert res.exit_code == 0
@@ -331,6 +331,7 @@ def test_cli_help_budgets():
         ["doctor"],
         ["schema"],
         ["mcp-stdio"],
+        ["setup"],
         ["profile", "list"],
         ["profile", "show"],
         ["profile", "add"],
@@ -340,6 +341,8 @@ def test_cli_help_budgets():
         ["profile", "remove"],
         ["browser", "status"],
         ["browser", "stop"],
+        ["task", "status"],
+        ["task", "cancel"],
         ["completions", "show"],
     ]
     for leaf in leaves:

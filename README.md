@@ -20,7 +20,9 @@ gmd profile add work --type paid               # create a profile
 gmd login --profile work --expected-email side@example.com  # human signs in via headed browser
 gmd doctor                                     # check deps, browser, proxy, GeoIP, auth, GemBridge hub
 gmd ask --repo ~/projects/app 'Explain diff'   # enqueue task, wake @Gembridge, emit result
+gmd ask --continue --repo ~/projects/app 'Next' # continue last saved chat for (profile, repo)
 gmd ask --prompt-file prompt.txt --output json # read prompt from file, emit JSON (untrusted=true)
+gmd task status --json                         # inspect queued and recent MCP tasks
 gmd browser status --json                      # inspect running long-lived CDP browser processes
 gmd browser stop --profile work                # stop long-lived browser for a profile
 gmd status --json                              # inspect proxy, timezone, auth, and slot status
@@ -28,13 +30,15 @@ gmd status --json                              # inspect proxy, timezone, auth, 
 
 ## Commands
 
-- `ask` — Enqueue a prompt and wake `@Gembridge` (or use `--allow-dom-fallback` on MCP hub failure). Flags: `--file`/`-f`/`--prompt-file`, `--repo`/`--repo-path`, `--profile`/`-p`, `--model`/`-m`, `--headed`/`--headless`, `--allow-dom-fallback`, `--approval-mode` (`always_allow|allow_once|manual`), `--stream`, `--dump-dom <dir>` (on `UI_SELECTOR_FAILED`, write sanitized DOM HTML, files `0600`, dir `0700`), `--output`/`-o`, `--json`.
+- `ask` — Enqueue a prompt and wake `@Gembridge` (or use `--allow-dom-fallback` on MCP hub failure). Flags: `--file`/`-f`/`--prompt-file`, `--repo`/`--repo-path`, `--profile`/`-p`, `--model`/`-m`/`--web-model` (accepts comma/pipe-separated candidates and enforces mode/model gates), `--chat-url`, `--continue` (reuse last saved chat per profile and repo), `--headed`/`--headless`, `--allow-dom-fallback`, `--approval-mode` (`always_allow|allow_once|manual`), `--no-nudge`, `--acceptance` (repeatable host command), `--acceptance-retries`, `--acceptance-timeout`, `--stream`, `--dump-dom <dir>` (on `UI_SELECTOR_FAILED`, write sanitized DOM HTML, files `0600`, dir `0700`), `--output`/`-o`, `--json`.
 - `mcp-stdio` — Run the stdlib-only JSON-RPC 2.0 stdio MCP server (`get_pending_task`, `report_task_done`) for `GemBridge` Local MCP Hub.
+- `task` — Inspect and cancel queued MCP tasks (`status [TASK_ID]`, `cancel <TASK_ID> --reason ...`).
 - `browser` — Inspect and stop long-lived profile browser processes (`status`, `stop`).
 - `login` — Open a standalone headed browser (no CDP flags) to sign in and record the profile identity marker (`--profile`/`-p`, `--expected-email`, `--proxy`, `--timezone`, `--timeout`).
 - `status` — Inspect proxy, timezone, auth, and slot status (`--profile`/`-p`, `--output`/`-o`, `--json`).
 - `inspect-dom` — Read-only selector calibration (headed CDP, 0 prompts): reports configured selectors, matches, ranked semantic candidates, and a proposed `[selectors]` snippet (`--profile`/`-p`, `--json`, `--dump-dom <dir>`, `--write-config` merges into `config.toml` atomically; comments in `config.toml` are not preserved).
-- `doctor` — Run environment, GeoIP/country, auth, and `gembridge_hub` health checks (`status: ok|missing`).
+- `doctor` — Run environment, GeoIP/country, auth, `gembridge_hub`, `mcp_registration`, `tunnel_funnel`, and `gemini_language` health checks (`status: ok|missing`).
+- `setup` — Register `gmd mcp-stdio` in Antigravity `mcp_config.json` and probe GemBridge `/health`.
 - `schema` — Emit JSON Schema for config and result types.
 - `profile` — Manage profiles (`add`, `list`, `show`, `use`, `rotate`, `resume`, `remove`).
 - `completions` — Generate shell completion scripts (`show bash|zsh|fish`).
@@ -46,7 +50,7 @@ Config lives at `GEMDELEGATE_CONFIG_DIR/config.toml` (defaults to platformdirs u
 - `[proxy]` — Proxy URL (`socks5://...`), `timezone`, `timezone_mode`, `expected_country` (2-letter ISO code), `geoip_urls`.
 - `[browser]` — `headed_default = true`, `keep_alive = true`, `webrtc_js_patch = false`.
 - `[pacing]` — Deterministic fixed spacing: `min_delay_s = 5.0`, `daily_cap = 50`, `model_cooldown_s = 0.0`, `wait_for_delay = true` (no random jitter).
-- `[mcp]` — `enabled = true`, `app_mention = "@Gembridge"`, `gembridge_health_url = "http://127.0.0.1:8787/health"`, `task_ttl_s = 600`, `max_prompt_bytes = 44000`, `[mcp.workspace_roots]` (`"" = "~/projects"`, `"@dev" = "~/dev"`).
+- `[mcp]` — `enabled = true`, `app_mention = "@Gembridge"`, `gembridge_health_url = "http://127.0.0.1:8787/health"`, `task_ttl_s = 600`, `max_prompt_bytes = 44000`, `nudge_enabled = true`, `nudge_wait_s = 30.0`, `acceptance_timeout_s = 120.0`, `acceptance_retries = 1`, `tunnel_url = ""`, `[mcp.workspace_roots]` (`"" = "~/projects"`, `"@dev" = "~/dev"`).
 - `[approvals]` — `default_mode = "always_allow"`, `allowed_apps = ["Gembridge"]`, `max_auto_approvals_per_ask = 25`, `max_same_tool_always_repeats = 2`, `click_delay_ms = 250`, `manual_timeout_s = 120.0`, `[approvals.per_tool]`.
 
 Guides:
@@ -58,5 +62,5 @@ Guides:
 - stdout carries data only; logs, prompts, and errors go to stderr.
 - Output formats: `--output text|markdown|json|csv|tsv` (`--json` alias for JSON). Responses carry `untrusted: true`.
 - Help modes: `-h`/`--help` prints plain-text agent help; `-hc`/`--help-compact` prints Rich compact help; `--help-json` emits JSON. Override with `GEMDELEGATE_HELP=full|compact`.
-- Exit codes: `0` success · `1` error · `2` usage/config · `3` network/proxy · `4` partial · `5` `NEEDS_HUMAN` · `6` `RATE_LIMITED`. Never auto-switch profiles on exit `5` or `6`.
+- Exit codes: `0` success · `1` error · `2` usage/config · `3` network/proxy · `4` partial · `5` `NEEDS_HUMAN` · `6` `RATE_LIMITED` · `7` `COMPLETED_UNREPORTED` · `8` `ACCEPTANCE_FAILED` · `13` `GATE_MISMATCH`. Never auto-switch profiles on exit `5` or `6`.
 - `NO_COLOR`, `TERM=dumb`, and `--no-color` suppress styling.

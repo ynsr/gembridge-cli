@@ -75,7 +75,8 @@ app = typer.Typer(
     help=(
         "CLI bridge to Gemini Web via standalone Chrome/Chromium/Brave + loopback CDP.\n\n"
         "Exit codes: 0 success, 1 error, 2 usage/config, 3 network/proxy, 4 partial, "
-        "5 needs_human, 6 rate_limited, 7 completed_unreported, 8 acceptance_failed."
+        "5 needs_human, 6 rate_limited, 7 completed_unreported, 8 acceptance_failed, "
+        "13 gate_mismatch."
     ),
 )
 app.add_typer(profile_app, name="profile")

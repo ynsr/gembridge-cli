@@ -30,7 +30,7 @@ def register_cli_help_catalog() -> None:
                 "Exit codes:",
                 "0=success | 1=error | 2=usage/config | 3=network/proxy | 4=partial"
                 " | 5=needs_human(halt,no-rotate) | 6=rate_limited(halt,no-rotate)"
-                " | 7=completed_unreported | 8=acceptance_failed.",
+                " | 7=completed_unreported | 8=acceptance_failed | 13=gate_mismatch.",
             ),
         ),
         group_meta={

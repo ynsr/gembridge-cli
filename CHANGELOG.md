@@ -1,0 +1,11 @@
+# Changelog
+
+## Unreleased
+
+- Add exit codes 7 (completed unreported), 8 (acceptance failed), and 13 (gate mismatch) plus updated MCP defaults and selector config.
+- Wait for reply stability and send one completion nudge when needed, or return exit code 7 instead of waiting indefinitely (`--no-nudge`).
+- Add `--continue` to resume the last saved Gemini chat session per profile and repository.
+- Support comma/pipe-separated `--web-model` candidates and fail with exit code 13 if the required mode or model cannot be selected.
+- Add `--acceptance` host verification commands with bounded retries (`--acceptance-retries`, `--acceptance-timeout`) and exit code 8 on failure.
+- Add `gmd task status` and `gmd task cancel` commands to inspect and cancel queued tasks.
+- Expand `gmd doctor` to check MCP config registration, tunnel/funnel reachability, and English Gemini UI language.
