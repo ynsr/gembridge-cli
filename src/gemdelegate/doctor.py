@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import json
 import stat
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 
@@ -17,6 +18,8 @@ from .errors import GemdelegateError
 from .proxy import redact_proxy_url, resolve_proxy_url, verify_proxy_running
 from .task_queue import check_gembridge_health
 from .timezone import resolve_expected_country, resolve_expected_timezone, verify_timezone
+
+CheckStatus = Literal["pass", "warn", "fail", "skip"]
 
 _REQUIRED_DEPS = (
     "typer",
@@ -30,6 +33,16 @@ _REQUIRED_DEPS = (
 )
 
 
+def _make_check(name: str, status: CheckStatus, detail: str, hint: str = "") -> dict[str, Any]:
+    return {
+        "name": name,
+        "status": status,
+        "ok": status != "fail",
+        "detail": detail,
+        "hint": hint,
+    }
+
+
 def _check_deps() -> dict[str, Any]:
     missing: list[str] = []
     for dep in _REQUIRED_DEPS:
@@ -39,8 +52,8 @@ def _check_deps() -> dict[str, Any]:
         except (ImportError, ValueError):
             missing.append(dep)
     if missing:
-        return {"name": "deps", "ok": False, "detail": f"missing: {', '.join(missing)}"}
-    return {"name": "deps", "ok": True, "detail": f"{len(_REQUIRED_DEPS)} packages installed"}
+        return _make_check("deps", "fail", f"missing: {', '.join(missing)}", hint="run `uv sync`")
+    return _make_check("deps", "pass", f"{len(_REQUIRED_DEPS)} packages installed")
 
 
 def _find_playwright_chromium() -> str:
@@ -57,16 +70,22 @@ def _check_chromium(picked: tuple[str, ProfileConfig] | None) -> dict[str, Any]:
     configured = picked[1].browser_binary if picked is not None else ""
     if configured:
         if Path(configured).is_file():
-            return {"name": "chromium", "ok": True, "detail": configured}
-        return {"name": "chromium", "ok": False, "detail": f"configured browser_binary not found: {configured}"}
+            return _make_check("chromium", "pass", configured)
+        return _make_check(
+            "chromium",
+            "fail",
+            f"configured browser_binary not found: {configured}",
+            hint="update browser_binary in config.toml or install Chromium",
+        )
     exe = resolve_browser_binary("", _find_playwright_chromium())
     if exe and Path(exe).is_file():
-        return {"name": "chromium", "ok": True, "detail": exe}
-    return {
-        "name": "chromium",
-        "ok": False,
-        "detail": "Chromium binary not found (install google-chrome or run `playwright install chromium`)",
-    }
+        return _make_check("chromium", "pass", exe)
+    return _make_check(
+        "chromium",
+        "fail",
+        "Chromium binary not found (install google-chrome or run `playwright install chromium`)",
+        hint="install google-chrome or run `playwright install chromium`",
+    )
 
 
 def _check_profile_permissions(cfg: Config) -> dict[str, Any]:
@@ -81,8 +100,102 @@ def _check_profile_permissions(cfg: Config) -> dict[str, Any]:
         if mode != 0o700:
             bad.append(f"{name}: {oct(mode)} (expected 0o700)")
     if bad:
-        return {"name": "profile_perms", "ok": False, "detail": "; ".join(bad)}
-    return {"name": "profile_perms", "ok": True, "detail": f"{checked} existing profile dir(s) verified 0o700"}
+        return _make_check(
+            "profile_perms",
+            "fail",
+            "; ".join(bad),
+            hint="run `chmod 700 <profile_dir>` on affected profile directories",
+        )
+    return _make_check("profile_perms", "pass", f"{checked} existing profile dir(s) verified 0o700")
+
+
+def _check_mcp_registration(mcp_config_path: Path | None = None) -> dict[str, Any]:
+    path = mcp_config_path or (Path.home() / ".gembridge" / "mcp_config.json")
+    if not path.is_file():
+        return _make_check(
+            "mcp_registration",
+            "warn",
+            f"MCP config not found at {path}",
+            hint="run `gmd setup` or register gemdelegate (`gmd mcp-stdio`) in your MCP config",
+        )
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return _make_check(
+            "mcp_registration",
+            "warn",
+            f"failed to read MCP config {path}: {exc}",
+            hint="fix or regenerate your MCP config JSON",
+        )
+    servers = data.get("mcpServers") if isinstance(data, dict) else None
+    candidates = servers if isinstance(servers, dict) else (data if isinstance(data, dict) else {})
+    for key, val in candidates.items():
+        k_low = str(key).lower()
+        if "gemdelegate" in k_low or k_low == "gmd":
+            return _make_check("mcp_registration", "pass", f"gemdelegate registered in {path}")
+        if isinstance(val, dict):
+            cmd = str(val.get("command", "")).lower()
+            args_str = " ".join(str(a).lower() for a in (val.get("args") or []) if isinstance(val.get("args"), list))
+            if "gemdelegate" in cmd or "gmd" in cmd or "mcp-stdio" in args_str:
+                return _make_check("mcp_registration", "pass", f"gemdelegate registered in {path}")
+    return _make_check(
+        "mcp_registration",
+        "warn",
+        f"gemdelegate not registered in {path}",
+        hint="add gemdelegate (`gmd mcp-stdio`) to mcpServers in your MCP config",
+    )
+
+
+def _check_tunnel_funnel(
+    tunnel_url: str,
+    *,
+    transport: httpx.BaseTransport | None = None,
+) -> dict[str, Any]:
+    url = tunnel_url.strip()
+    if not url:
+        return _make_check(
+            "tunnel_funnel",
+            "skip",
+            "mcp.tunnel_url not configured",
+            hint="set [mcp] tunnel_url in config.toml if using Tailscale Funnel or a reverse tunnel",
+        )
+    try:
+        with httpx.Client(transport=transport, timeout=5.0, follow_redirects=False) as client:
+            resp = client.get(url)
+    except (httpx.HTTPError, OSError) as exc:
+        return _make_check(
+            "tunnel_funnel",
+            "warn",
+            f"{url} unreachable: {exc}",
+            hint="verify Tailscale Funnel or tunnel service is running and reachable",
+        )
+    if (200 <= resp.status_code < 400) or resp.status_code in (401, 405):
+        return _make_check("tunnel_funnel", "pass", f"{url} reachable (HTTP {resp.status_code})")
+    return _make_check(
+        "tunnel_funnel",
+        "warn",
+        f"{url} returned HTTP {resp.status_code}",
+        hint="verify Tailscale Funnel or tunnel service is forwarding to GemBridge",
+    )
+
+
+def _check_gemini_language(lang: str | None) -> dict[str, Any]:
+    if lang is None or not lang.strip():
+        return _make_check(
+            "gemini_language",
+            "skip",
+            "page language not detected",
+            hint="authenticate a profile so doctor can inspect Gemini html[lang]",
+        )
+    cleaned = lang.strip()
+    if cleaned.lower().startswith("en"):
+        return _make_check("gemini_language", "pass", f"html[lang]={cleaned!r}")
+    return _make_check(
+        "gemini_language",
+        "warn",
+        f"non-English Gemini UI detected (html[lang]={cleaned!r})",
+        hint="switch Google/Gemini account language to English (en) for reliable DOM selectors",
+    )
 
 
 def _pick_profile(cfg: Config) -> tuple[str, ProfileConfig] | None:
@@ -101,6 +214,8 @@ def run_doctor(
     backend: GeminiBackend | None = None,
     geoip_transport: httpx.BaseTransport | None = None,
     hub_transport: httpx.BaseTransport | None = None,
+    tunnel_transport: httpx.BaseTransport | None = None,
+    mcp_config_path: Path | None = None,
 ) -> tuple[bool, list[dict[str, Any]]]:
     """Run health checks and return (all_ok, checks)."""
     picked = _pick_profile(cfg)
@@ -114,25 +229,22 @@ def run_doctor(
     if chromium_chk["ok"]:
         brave_note = check_brave_fingerprinting_note(str(chromium_chk["detail"]))
         if brave_note:
-            checks.append({"name": "brave_fingerprint", "ok": True, "detail": brave_note})
+            checks.append(_make_check("brave_fingerprint", "warn", brave_note))
     checks.extend(
         [
-            {
-                "name": "config",
-                "ok": True,
-                "detail": f"{len(cfg.profiles)} profile(s) configured",
-            },
+            _make_check("config", "pass", f"{len(cfg.profiles)} profile(s) configured"),
             _check_profile_permissions(cfg),
         ]
     )
 
     if picked is None:
         checks.append(
-            {
-                "name": "profile",
-                "ok": False,
-                "detail": "no enabled profile configured (run `gemdelegate profile add ...`)",
-            }
+            _make_check(
+                "profile",
+                "fail",
+                "no enabled profile configured (run `gemdelegate profile add ...`)",
+                hint="run `gmd profile add <name>`",
+            )
         )
 
     proxy_url = ""
@@ -141,9 +253,9 @@ def run_doctor(
         proxy_url = resolve_proxy_url(None, prof_cfg, cfg)
         verify_proxy_running(proxy_url, timeout_s=cfg.proxy.connect_timeout_s)
         proxy_ok = True
-        checks.append({"name": "proxy", "ok": True, "detail": redact_proxy_url(proxy_url)})
+        checks.append(_make_check("proxy", "pass", redact_proxy_url(proxy_url)))
     except GemdelegateError as exc:
-        checks.append({"name": "proxy", "ok": False, "detail": exc.message})
+        checks.append(_make_check("proxy", "fail", exc.message, hint=exc.hint or ""))
 
     active_tz = ""
     if proxy_ok:
@@ -161,15 +273,9 @@ def run_doctor(
             active_tz = tz_res.active_tz
             country_part = f", country={tz_res.country}" if tz_res.country else ""
             tz_detail = f"{tz_res.active_tz} (detected={tz_res.detected_tz}, source={tz_res.source}{country_part})"
-            checks.append(
-                {
-                    "name": "timezone",
-                    "ok": True,
-                    "detail": tz_detail,
-                }
-            )
+            checks.append(_make_check("timezone", "pass", tz_detail))
         except GemdelegateError as exc:
-            checks.append({"name": "timezone", "ok": False, "detail": exc.message})
+            checks.append(_make_check("timezone", "fail", exc.message, hint=exc.hint or ""))
 
     if picked and proxy_ok and active_tz:
         prof_name, prof = picked
@@ -191,17 +297,28 @@ def run_doctor(
                 )
             )
             checks.append(
-                {
-                    "name": "auth",
-                    "ok": bool(authed),
-                    "detail": f"profile {prof_name!r} {'authenticated' if authed else 'not authenticated'}",
-                }
+                _make_check(
+                    "auth",
+                    "pass" if authed else "fail",
+                    f"profile {prof_name!r} {'authenticated' if authed else 'not authenticated'}",
+                    hint="" if authed else f"run `gmd login --profile {prof_name}`",
+                )
             )
+            checks.append(_check_gemini_language(getattr(be, "last_page_lang", None)))
         except GemdelegateError as exc:
-            checks.append({"name": "auth", "ok": False, "detail": exc.message})
+            checks.append(_make_check("auth", "fail", exc.message, hint=exc.hint or ""))
 
     if cfg.mcp.enabled:
         hub_ok, hub_detail = check_gembridge_health(cfg.mcp.gembridge_health_url, transport=hub_transport)
-        checks.append({"name": "gembridge_hub", "ok": hub_ok, "detail": hub_detail})
+        checks.append(
+            _make_check(
+                "gembridge_hub",
+                "pass" if hub_ok else "fail",
+                hub_detail,
+                hint="" if hub_ok else "start GemBridge or disable [mcp] in config.toml",
+            )
+        )
+        checks.append(_check_mcp_registration(mcp_config_path))
+        checks.append(_check_tunnel_funnel(cfg.mcp.tunnel_url, transport=tunnel_transport))
 
     return all(bool(c["ok"]) for c in checks), checks

@@ -83,6 +83,8 @@ class GeminiBackend(ABC):
         webrtc_js_patch: bool = False,
     ) -> bool: ...
 
+    last_page_lang: str | None = None
+
     @abstractmethod
     async def headed_login(
         self, *, profile_dir: Path, proxy_url: str, timezone: str, timeout_s: float,
@@ -104,11 +106,14 @@ class FakeBackend(GeminiBackend):
         self, *, chunks: list[str] | None = None, chat_url: str = "https://gemini.google.com/app/fake123",
         authenticated: bool = True, fail_after_chunks: GemdelegateError | None = None,
         fail_before_stream: GemdelegateError | None = None, on_ask: Callable[[str], None] | None = None,
+        page_lang: str | None = None,
     ) -> None:
         self.chunks = chunks if chunks is not None else ["Test response."]
         self.chat_url, self.authenticated = chat_url, authenticated
         self.fail_after_chunks, self.fail_before_stream = fail_after_chunks, fail_before_stream
         self.on_ask = on_ask
+        self.page_lang = page_lang
+        self.last_page_lang: str | None = None
         self.closed_browser_calls = self.shutdown_idle_calls = 0
         self.calls: list[dict[str, Any]] = []
 
@@ -155,6 +160,7 @@ class FakeBackend(GeminiBackend):
         password_store: str = "basic", headed: bool = True, keep_alive: bool = True,
         webrtc_js_patch: bool = False,
     ) -> bool:
+        self.last_page_lang = self.page_lang
         return self.authenticated
 
     async def headed_login(
@@ -570,6 +576,11 @@ class PlaywrightBackend(GeminiBackend):
                     browser, timezone, webrtc_js_patch=webrtc_js_patch, reuse_tab=reuse_tab
                 )
                 await page.goto(GEMINI_APP_URL, wait_until="domcontentloaded", timeout=30000)
+                self.last_page_lang = None
+                with contextlib.suppress(Exception):
+                    lang_val = await page.evaluate("() => document.documentElement.lang || ''")
+                    if isinstance(lang_val, str) and lang_val.strip():
+                        self.last_page_lang = lang_val.strip()
                 if await self._first_visible(page, self.selectors.sign_in_indicator, timeout_ms=1500) is not None:
                     return False
                 authenticated = await self._first_visible(page, self.selectors.composer, timeout_ms=5000) is not None

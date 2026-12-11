@@ -367,8 +367,10 @@ def doctor_cmd(
     else:
         print(f"status: {status}")
         for chk in checks:
-            tag = "OK" if chk["ok"] else "FAIL"
-            print(f"  {tag} {chk['name']}: {chk['detail']}")
+            badge = str(chk.get("status") or ("pass" if chk.get("ok") else "fail")).upper()
+            print(f"  {badge} {chk['name']}: {chk['detail']}")
+            if chk.get("hint"):
+                print(f"      hint: {chk['hint']}")
     if not ok:
         raise typer.Exit(code=EXIT_ERROR)
 
