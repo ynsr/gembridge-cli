@@ -30,7 +30,7 @@ from .cli_profile import (
 )
 from .config import Config, load_config
 from .doctor import run_doctor
-from .errors import EXIT_ERROR, GembridgeError
+from .errors import EXIT_ERROR, GemdelegateError
 from .login import run_login
 from .output import (
     emit_ask_result,
@@ -54,7 +54,7 @@ class Shell(StrEnum):
 
 
 app = typer.Typer(
-    name="gembridge",
+    name="gemdelegate",
     cls=RichHelpGroup,
     add_completion=False,
     no_args_is_help=True,
@@ -77,7 +77,7 @@ app.add_typer(completions_app, name="completions")
 
 def _print_version(value: bool) -> None:
     if value:
-        print(f"gembridge {__version__}")
+        print(f"gemdelegate {__version__}")
         raise typer.Exit()
 
 
@@ -87,17 +87,21 @@ def _globals(
         bool, typer.Option("--version", callback=_print_version, is_eager=True, help="Print version and exit")
     ] = False,
     verbose: Annotated[
-        bool, typer.Option("--verbose", "-v", help="Verbose stderr logs", envvar="GEMBRIDGE_VERBOSE")
+        bool, typer.Option("--verbose", "-v", help="Verbose stderr logs", envvar="GEMDELEGATE_VERBOSE")
     ] = False,
     quiet: Annotated[
-        bool, typer.Option("--quiet", "-q", help="Suppress hints in errors", envvar="GEMBRIDGE_QUIET")
+        bool, typer.Option("--quiet", "-q", help="Suppress hints in errors", envvar="GEMDELEGATE_QUIET")
     ] = False,
     no_input: Annotated[
-        bool, typer.Option("--no-input", help="Never prompt; fail instead", envvar="GEMBRIDGE_NO_INPUT")
+        bool, typer.Option("--no-input", help="Never prompt; fail instead", envvar="GEMDELEGATE_NO_INPUT")
     ] = False,
     no_color: NoColor = False,
 ) -> None:
-    for flag, var in ((verbose, "GEMBRIDGE_VERBOSE"), (quiet, "GEMBRIDGE_QUIET"), (no_input, "GEMBRIDGE_NO_INPUT")):
+    for flag, var in (
+        (verbose, "GEMDELEGATE_VERBOSE"),
+        (quiet, "GEMDELEGATE_QUIET"),
+        (no_input, "GEMDELEGATE_NO_INPUT"),
+    ):
         if flag:
             os.environ[var] = "1"
 
@@ -156,7 +160,7 @@ def ask_cmd(
         prompt_file=file,
         repo_path=repo,
         no_prefix=no_prefix,
-        no_input=bool(os.environ.get("GEMBRIDGE_NO_INPUT")),
+        no_input=bool(os.environ.get("GEMDELEGATE_NO_INPUT")),
         profile_name=profile,
         profile_type=ptype,
         cli_model=model,
@@ -272,7 +276,7 @@ def doctor_cmd(
 def schema_cmd(no_color: NoColor = False) -> None:
     """Output JSON Schema for config, ask/status results, and field discovery."""
     payload: dict[str, Any] = {
-        "name": "gembridge",
+        "name": "gemdelegate",
         "version": __version__,
         "config_schema": Config.model_json_schema(),
         "ask_result_fields": list(AskResult._fields),
@@ -292,8 +296,8 @@ def completions_show(
 ) -> None:
     """Print shell completion script for bash, zsh, or fish."""
     script = typer.completion.get_completion_script(
-        prog_name="gembridge",
-        complete_var="_GEMBRIDGE_COMPLETE",
+        prog_name="gemdelegate",
+        complete_var="_GEMDELEGATE_COMPLETE",
         shell=shell.value,
     )
     print(script)
@@ -307,7 +311,7 @@ def _want_json_error() -> bool:
         return True
     if "--json" in sys.argv:
         return True
-    if os.environ.get("GEMBRIDGE_OUTPUT", "").strip().lower() in {"json", "jsonl"}:
+    if os.environ.get("GEMDELEGATE_OUTPUT", "").strip().lower() in {"json", "jsonl"}:
         return True
     for idx, arg in enumerate(sys.argv):
         if arg in {"-o", "--output"} and idx + 1 < len(sys.argv):
@@ -319,9 +323,9 @@ def _want_json_error() -> bool:
     return False
 
 
-def _fail(err: GembridgeError) -> None:
-    if os.environ.get("GEMBRIDGE_QUIET"):
-        err = GembridgeError(err.code, err.message, "", exit_code=err.exit_code)
+def _fail(err: GemdelegateError) -> None:
+    if os.environ.get("GEMDELEGATE_QUIET"):
+        err = GemdelegateError(err.code, err.message, "", exit_code=err.exit_code)
     emit_error(err, json_mode=_want_json_error(), no_color=is_no_color())
     raise SystemExit(err.exit_code)
 
@@ -336,24 +340,28 @@ def main() -> None:
     except (_ClickExit, typer.Exit) as exc:
         raise SystemExit(getattr(exc, "exit_code", 0)) from exc
     except NoArgsIsHelpError:
-        _fail(GembridgeError("INVALID_INPUT", "no command given", "run `gembridge --help` for usage"))
+        _fail(GemdelegateError("INVALID_INPUT", "no command given", "run `gemdelegate --help` for usage"))
     except UsageError as exc:
-        _fail(GembridgeError("INVALID_INPUT", str(exc).strip() or "invalid usage", "run `gembridge --help` for usage"))
+        _fail(
+            GemdelegateError(
+                "INVALID_INPUT", str(exc).strip() or "invalid usage", "run `gemdelegate --help` for usage"
+            )
+        )
     except ClickException as exc:
-        _fail(GembridgeError("INVALID_INPUT", str(exc).strip() or "command error", "run `gembridge --help`"))
+        _fail(GemdelegateError("INVALID_INPUT", str(exc).strip() or "command error", "run `gemdelegate --help`"))
     except (typer.Abort, _ClickAbort, EOFError):
-        _fail(GembridgeError("INVALID_INPUT", "aborted", "", exit_code=EXIT_ERROR))
-    except GembridgeError as exc:
+        _fail(GemdelegateError("INVALID_INPUT", "aborted", "", exit_code=EXIT_ERROR))
+    except GemdelegateError as exc:
         _fail(exc)
     except KeyboardInterrupt:
         raise SystemExit(130) from None
     except Exception as exc:
-        if os.environ.get("GEMBRIDGE_VERBOSE"):
+        if os.environ.get("GEMDELEGATE_VERBOSE"):
             import traceback
 
             traceback.print_exc(file=sys.stderr)
         _fail(
-            GembridgeError(
+            GemdelegateError(
                 "INTERNAL_ERROR", str(exc) or repr(exc), "re-run with -v for a traceback", exit_code=EXIT_ERROR
             )
         )

@@ -8,11 +8,11 @@ import threading
 import httpx
 import pytest
 
-from gembridge.backend import FakeBackend
-from gembridge.config import Config, ProfileConfig
-from gembridge.errors import EXIT_PARTIAL, GembridgeError
-from gembridge.locking import active_slot_count
-from gembridge.runner import execute_ask, execute_status, resolve_model
+from gemdelegate.backend import FakeBackend
+from gemdelegate.config import Config, ProfileConfig
+from gemdelegate.errors import EXIT_PARTIAL, GemdelegateError
+from gemdelegate.locking import active_slot_count
+from gemdelegate.runner import execute_ask, execute_status, resolve_model
 
 
 def _start_socks5_ok():
@@ -42,14 +42,14 @@ def _start_socks5_ok():
 def test_resolve_model_precedence_and_none():
     prof_with = ProfileConfig(type="paid", default_model="Gemini 4 Neon")
     prof_none = ProfileConfig(type="free", default_model=None)
-    assert resolve_model("Custom", prof_with, {"GEMBRIDGE_MODEL": "EnvModel"}) == "Custom"
-    assert resolve_model(None, prof_with, {"GEMBRIDGE_MODEL": "EnvModel"}) == "EnvModel"
+    assert resolve_model("Custom", prof_with, {"GEMDELEGATE_MODEL": "EnvModel"}) == "Custom"
+    assert resolve_model(None, prof_with, {"GEMDELEGATE_MODEL": "EnvModel"}) == "EnvModel"
     assert resolve_model(None, prof_with, {}) == "Gemini 4 Neon"
     assert resolve_model(None, prof_none, {}) is None
 
 
 def test_execute_ask_streams_and_promotes_partial_error_to_exit_4(monkeypatch, tmp_path):
-    monkeypatch.setenv("GEMBRIDGE_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
     port, t, stop = _start_socks5_ok()
     try:
         cfg = Config(
@@ -85,9 +85,9 @@ def test_execute_ask_streams_and_promotes_partial_error_to_exit_4(monkeypatch, t
         # Review Focus #5: error AFTER >=1 delta -> exit 4
         fb_partial = FakeBackend(
             chunks=["partial-chunk"],
-            fail_after_chunks=GembridgeError("RESPONSE_TIMEOUT", "stalled", "retry"),
+            fail_after_chunks=GemdelegateError("RESPONSE_TIMEOUT", "stalled", "retry"),
         )
-        with pytest.raises(GembridgeError) as exc_partial:
+        with pytest.raises(GemdelegateError) as exc_partial:
             execute_ask(
                 cfg,
                 prompt_arg="hello",
@@ -103,9 +103,9 @@ def test_execute_ask_streams_and_promotes_partial_error_to_exit_4(monkeypatch, t
         # Error BEFORE any delta -> preserve original exit code (1)
         fb_early = FakeBackend(
             chunks=["unused"],
-            fail_before_stream=GembridgeError("RESPONSE_TIMEOUT", "stalled", "retry"),
+            fail_before_stream=GemdelegateError("RESPONSE_TIMEOUT", "stalled", "retry"),
         )
-        with pytest.raises(GembridgeError) as exc_early:
+        with pytest.raises(GemdelegateError) as exc_early:
             execute_ask(
                 cfg,
                 prompt_arg="hello",
@@ -120,9 +120,9 @@ def test_execute_ask_streams_and_promotes_partial_error_to_exit_4(monkeypatch, t
         # Non-streaming error AFTER chunks (on_delta=None) -> preserve original exit code (1), NOT PARTIAL_RESPONSE (4)
         fb_non_stream = FakeBackend(
             chunks=["partial-chunk"],
-            fail_after_chunks=GembridgeError("RESPONSE_TIMEOUT", "stalled", "retry"),
+            fail_after_chunks=GemdelegateError("RESPONSE_TIMEOUT", "stalled", "retry"),
         )
-        with pytest.raises(GembridgeError) as exc_non_stream:
+        with pytest.raises(GemdelegateError) as exc_non_stream:
             execute_ask(
                 cfg,
                 prompt_arg="hello",
@@ -141,7 +141,7 @@ def test_execute_ask_streams_and_promotes_partial_error_to_exit_4(monkeypatch, t
 
 
 def test_execute_status_returns_profile_state(monkeypatch, tmp_path):
-    monkeypatch.setenv("GEMBRIDGE_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
     port, t, stop = _start_socks5_ok()
     try:
         cfg = Config(

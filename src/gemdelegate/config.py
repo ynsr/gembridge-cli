@@ -13,7 +13,7 @@ import pydantic
 import tomli_w
 from platformdirs import user_config_dir, user_data_dir, user_state_dir
 
-from .errors import GembridgeError
+from .errors import GemdelegateError
 
 ProfileType = Literal["free", "paid"]
 TimezoneMode = Literal["strict", "auto"]
@@ -103,15 +103,15 @@ class Config(pydantic.BaseModel):
 
 
 def config_dir() -> Path:
-    return Path(os.environ.get("GEMBRIDGE_CONFIG_DIR") or user_config_dir("gembridge"))
+    return Path(os.environ.get("GEMDELEGATE_CONFIG_DIR") or user_config_dir("gemdelegate"))
 
 
 def data_dir() -> Path:
-    return Path(os.environ.get("GEMBRIDGE_DATA_DIR") or user_data_dir("gembridge"))
+    return Path(os.environ.get("GEMDELEGATE_DATA_DIR") or user_data_dir("gemdelegate"))
 
 
 def state_dir() -> Path:
-    return Path(os.environ.get("GEMBRIDGE_STATE_DIR") or user_state_dir("gembridge"))
+    return Path(os.environ.get("GEMDELEGATE_STATE_DIR") or user_state_dir("gemdelegate"))
 
 
 def config_path() -> Path:
@@ -120,7 +120,7 @@ def config_path() -> Path:
 
 def validate_profile_name(name: str) -> str:
     if not _PROFILE_NAME_RE.fullmatch(name):
-        raise GembridgeError(
+        raise GemdelegateError(
             "CONFIG_ERROR",
             f"invalid profile name {name!r}",
             "use 1-64 characters starting with letter/digit, containing only letters, digits, '-' or '_'",
@@ -144,7 +144,7 @@ def load_config(path: Path | None = None) -> Config:
         data = tomllib.loads(raw_bytes.decode("utf-8"))
         cfg = Config.model_validate(data)
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, pydantic.ValidationError) as exc:
-        raise GembridgeError(
+        raise GemdelegateError(
             "CONFIG_ERROR",
             f"failed to load config file {target}: {exc}",
             f"fix or remove {target}",
@@ -152,10 +152,10 @@ def load_config(path: Path | None = None) -> Config:
     for pname in cfg.profiles:
         validate_profile_name(pname)
     if cfg.default_profile and cfg.default_profile not in cfg.profiles:
-        raise GembridgeError(
+        raise GemdelegateError(
             "CONFIG_ERROR",
             f"default_profile {cfg.default_profile!r} not found in {target}",
-            "run `gembridge profile use <name>` or fix default_profile",
+            "run `gemdelegate profile use <name>` or fix default_profile",
         )
     return cfg
 
@@ -185,7 +185,7 @@ def add_profile(
     validate_profile_name(name)
     cfg = load_config()
     if name in cfg.profiles and not overwrite:
-        raise GembridgeError(
+        raise GemdelegateError(
             "CONFIG_ERROR",
             f"profile {name!r} already exists",
             "choose another name or remove the existing profile first",
@@ -214,10 +214,10 @@ def use_profile(name: str) -> Config:
     validate_profile_name(name)
     cfg = load_config()
     if name not in cfg.profiles:
-        raise GembridgeError(
+        raise GemdelegateError(
             "PROFILE_NOT_FOUND",
             f"profile {name!r} does not exist",
-            "run `gembridge profile list` to see available profiles",
+            "run `gemdelegate profile list` to see available profiles",
         )
     cfg.default_profile = name
     save_config(cfg)
@@ -228,10 +228,10 @@ def remove_profile(name: str, delete_data: bool = False) -> tuple[Config, Path |
     validate_profile_name(name)
     cfg = load_config()
     if name not in cfg.profiles:
-        raise GembridgeError(
+        raise GemdelegateError(
             "PROFILE_NOT_FOUND",
             f"profile {name!r} does not exist",
-            "run `gembridge profile list` to see available profiles",
+            "run `gemdelegate profile list` to see available profiles",
         )
     entry = cfg.profiles.pop(name)
     prof_dir = resolve_profile_dir(name, entry)

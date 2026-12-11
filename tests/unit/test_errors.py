@@ -1,9 +1,9 @@
-from gembridge.errors import (
+from gemdelegate.errors import (
     EXIT_ERROR,
     EXIT_NETWORK,
     EXIT_PARTIAL,
     EXIT_USAGE,
-    GembridgeError,
+    GemdelegateError,
     exit_code_for,
 )
 
@@ -28,8 +28,8 @@ def test_exit_code_mapping():
     assert exit_code_for("UNKNOWN_CODE") == EXIT_ERROR
 
 
-def test_gembridge_error_envelope():
-    err = GembridgeError(
+def test_gemdelegate_error_envelope():
+    err = GemdelegateError(
         "PROXY_UNREACHABLE",
         "SOCKS5 proxy 127.0.0.1:20170 refused connection",
         "Start your SOCKS5 proxy on localhost:20170 or pass --proxy",

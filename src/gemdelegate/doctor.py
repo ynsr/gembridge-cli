@@ -13,7 +13,7 @@ import httpx
 from .backend import GeminiBackend, PlaywrightBackend
 from .browser_cdp import resolve_browser_binary
 from .config import Config, ProfileConfig, resolve_profile_dir
-from .errors import GembridgeError
+from .errors import GemdelegateError
 from .proxy import resolve_proxy_url, verify_proxy_running
 from .timezone import resolve_expected_timezone, verify_timezone
 
@@ -120,7 +120,7 @@ def run_doctor(
             {
                 "name": "profile",
                 "ok": False,
-                "detail": "no enabled profile configured (run `gembridge profile add ...`)",
+                "detail": "no enabled profile configured (run `gemdelegate profile add ...`)",
             }
         )
 
@@ -131,7 +131,7 @@ def run_doctor(
         verify_proxy_running(proxy_url, timeout_s=cfg.proxy.connect_timeout_s)
         proxy_ok = True
         checks.append({"name": "proxy", "ok": True, "detail": proxy_url})
-    except GembridgeError as exc:
+    except GemdelegateError as exc:
         checks.append({"name": "proxy", "ok": False, "detail": exc.message})
 
     active_tz = ""
@@ -153,7 +153,7 @@ def run_doctor(
                     "detail": f"{tz_res.active_tz} (detected={tz_res.detected_tz}, source={tz_res.source})",
                 }
             )
-        except GembridgeError as exc:
+        except GemdelegateError as exc:
             checks.append({"name": "timezone", "ok": False, "detail": exc.message})
 
     if picked and proxy_ok and active_tz:
@@ -179,7 +179,7 @@ def run_doctor(
                     "detail": f"profile {prof_name!r} {'authenticated' if authed else 'not authenticated'}",
                 }
             )
-        except GembridgeError as exc:
+        except GemdelegateError as exc:
             checks.append({"name": "auth", "ok": False, "detail": exc.message})
 
     return all(bool(c["ok"]) for c in checks), checks

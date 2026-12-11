@@ -1,4 +1,4 @@
-# gembridge
+# gemdelegate
 
 CLI bridge to Gemini Web (`gemini.google.com`) via a standalone Chrome/Chromium/Brave process controlled over loopback CDP (`connect_over_cdp`), with standalone headed login (no CDP flags), mandatory proxy, and GeoIP timezone verification.
 
@@ -15,17 +15,17 @@ Tests run offline with mocked browser/network transports.
 ## Quick start
 
 ```bash
-gembridge profile add work --type paid               # create a profile
-gembridge login --profile work                       # open headed browser to sign in
-gembridge doctor                                     # check environment and profiles (status: ok|missing)
-gembridge ask 'Explain this diff'                    # send a prompt
-gembridge ask --prompt-file prompt.txt --output json # read prompt from file, emit JSON
-gembridge status --json                              # inspect proxy, timezone, auth, and slot status
-gembridge profile list                               # list configured profiles
-gembridge profile use work                           # set default profile
-gembridge profile remove work --dry-run              # preview removal; add --yes to execute
-gembridge schema                                     # emit JSON Schema for config and result types
-gembridge completions show bash                      # bash|zsh|fish (also installed by install.sh)
+gemdelegate profile add work --type paid               # create a profile
+gemdelegate login --profile work                       # open headed browser to sign in
+gemdelegate doctor                                     # check environment and profiles (status: ok|missing)
+gemdelegate ask 'Explain this diff'                    # send a prompt
+gemdelegate ask --prompt-file prompt.txt --output json # read prompt from file, emit JSON
+gemdelegate status --json                              # inspect proxy, timezone, auth, and slot status
+gemdelegate profile list                               # list configured profiles
+gemdelegate profile use work                           # set default profile
+gemdelegate profile remove work --dry-run              # preview removal; add --yes to execute
+gemdelegate schema                                     # emit JSON Schema for config and result types
+gemdelegate completions show bash                      # bash|zsh|fish (also installed by install.sh)
 ```
 
 ## Commands
@@ -42,7 +42,7 @@ gembridge completions show bash                      # bash|zsh|fish (also insta
 
 - stdout carries data only; logs, prompts, and errors go to stderr.
 - Output formats: `--output text|markdown|json|csv|tsv` (`--json` alias for JSON).
-- Help modes: `-h`/`--help` prints plain-text agent help; `-hc`/`--help-compact` prints Rich compact help; `--help-json` emits JSON. Override with `GEMBRIDGE_HELP=full|compact`.
+- Help modes: `-h`/`--help` prints plain-text agent help; `-hc`/`--help-compact` prints Rich compact help; `--help-json` emits JSON. Override with `GEMDELEGATE_HELP=full|compact`.
 - Exit codes: `0` success · `1` error · `2` usage/config · `3` network/proxy/auth · `4` partial.
 - `NO_COLOR`, `TERM=dumb`, and `--no-color` suppress styling.
-- Config directory defaults to platformdirs user config dir; override with `GEMBRIDGE_CONFIG_DIR`.
+- Config directory defaults to platformdirs user config dir; override with `GEMDELEGATE_CONFIG_DIR`.

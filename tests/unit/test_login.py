@@ -1,8 +1,8 @@
 import pytest
 
-from gembridge.backend import FakeBackend
-from gembridge.errors import GembridgeError
-from gembridge.login import run_login
+from gemdelegate.backend import FakeBackend
+from gemdelegate.errors import GemdelegateError
+from gemdelegate.login import run_login
 
 
 def test_login_succeeds_when_authenticated(tmp_path):
@@ -22,7 +22,7 @@ def test_login_succeeds_when_authenticated(tmp_path):
 
 def test_login_raises_if_probe_still_unauthenticated(tmp_path):
     fb = FakeBackend(authenticated=False)
-    with pytest.raises(GembridgeError) as exc_info:
+    with pytest.raises(GemdelegateError) as exc_info:
         run_login(
             "personal",
             tmp_path / "prof",

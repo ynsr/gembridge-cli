@@ -9,7 +9,7 @@ from typing import NamedTuple
 from urllib.parse import urlparse
 
 from .config import Config, ProfileConfig
-from .errors import GembridgeError
+from .errors import GemdelegateError
 
 ALLOWED_SCHEMES = frozenset({"socks5", "socks5h", "http", "https"})
 
@@ -30,14 +30,14 @@ def resolve_proxy_url(
     environ = env if env is not None else os.environ
     candidates = [
         cli_proxy,
-        environ.get("GEMBRIDGE_PROXY"),
+        environ.get("GEMDELEGATE_PROXY"),
         profile.proxy if profile else None,
         cfg.proxy.url,
     ]
     for item in candidates:
         if item and item.strip():
             return item.strip()
-    raise GembridgeError(
+    raise GemdelegateError(
         "CONFIG_ERROR",
         "proxy URL is empty",
         "configure [proxy].url or pass --proxy socks5://localhost:20170",
@@ -46,12 +46,12 @@ def resolve_proxy_url(
 
 def parse_proxy_url(url: str) -> ParsedProxy:
     if not url or not url.strip():
-        raise GembridgeError("CONFIG_ERROR", "proxy URL cannot be empty", "pass --proxy socks5://localhost:20170")
+        raise GemdelegateError("CONFIG_ERROR", "proxy URL cannot be empty", "pass --proxy socks5://localhost:20170")
     cleaned = url.strip()
     parsed = urlparse(cleaned)
     scheme = (parsed.scheme or "").lower()
     if scheme not in ALLOWED_SCHEMES:
-        raise GembridgeError(
+        raise GemdelegateError(
             "CONFIG_ERROR",
             f"unsupported proxy scheme {scheme!r} in {url!r}",
             f"use one of: {', '.join(sorted(ALLOWED_SCHEMES))}",
@@ -59,13 +59,13 @@ def parse_proxy_url(url: str) -> ParsedProxy:
     try:
         port = parsed.port
     except ValueError as exc:
-        raise GembridgeError(
+        raise GemdelegateError(
             "CONFIG_ERROR",
             f"invalid port in proxy URL {url!r}: {exc}",
             "example: socks5://localhost:20170",
         ) from exc
     if not parsed.hostname or port is None:
-        raise GembridgeError(
+        raise GemdelegateError(
             "CONFIG_ERROR",
             f"proxy URL {url!r} must include host and port",
             "example: socks5://localhost:20170",
@@ -82,15 +82,15 @@ def verify_proxy_running(url: str, timeout_s: float = 3.0) -> ParsedProxy:
                 sock.sendall(b"\x05\x01\x00")
                 reply = sock.recv(2)
                 if len(reply) < 2 or reply[0] != 0x05 or reply[1] == 0xFF:
-                    raise GembridgeError(
+                    raise GemdelegateError(
                         "PROXY_UNREACHABLE",
                         f"SOCKS5 proxy {parsed.host}:{parsed.port} rejected handshake ({reply!r})",
                         f"verify your SOCKS5 proxy at {parsed.url}",
                     )
-    except GembridgeError:
+    except GemdelegateError:
         raise
     except OSError as exc:
-        raise GembridgeError(
+        raise GemdelegateError(
             "PROXY_UNREACHABLE",
             f"proxy {parsed.url} is not reachable: {exc}",
             f"start the proxy on {parsed.host}:{parsed.port} or pass --proxy",

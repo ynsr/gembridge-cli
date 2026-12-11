@@ -123,12 +123,12 @@ def resolve_help_mode(
     env: Mapping[str, str] | None = None,
     is_tty: bool | None = None,
 ) -> str:
-    """Precedence: explicit flag > GEMBRIDGE_HELP > CLI_HELP_MODE > default 'full'."""
+    """Precedence: explicit flag > GEMDELEGATE_HELP > CLI_HELP_MODE > default 'full'."""
     explicit = ctx.find_root().meta.get("help_mode")
     if explicit in {"full", "compact", "json"}:
         return explicit
     environ = env if env is not None else os.environ
-    for var in ("GEMBRIDGE_HELP", "CLI_HELP_MODE"):
+    for var in ("GEMDELEGATE_HELP", "CLI_HELP_MODE"):
         val = (environ.get(var) or "").strip().lower()
         if val in {"full", "compact"}:
             return val
@@ -178,7 +178,7 @@ def format_root_full(group: click.Group, ctx: click.Context) -> str:
     panel_order: tuple[str, ...] = _CATALOG["panel_order"]  # type: ignore[assignment]
     contract: tuple[tuple[str, str], ...] = _CATALOG["contract_gotchas"]  # type: ignore[assignment]
 
-    prog = ctx.info_name or "gembridge"
+    prog = ctx.info_name or "gemdelegate"
     out = [
         f"NAME: {prog} — {((group.help or '').splitlines() or [''])[0]}",
         f"USAGE: {prog} [GLOBAL OPTIONS] COMMAND [ARGS]..."
@@ -245,7 +245,7 @@ def format_group_full(group: click.Group, ctx: click.Context, path: str) -> str:
     usage = f"USAGE: {ctx.command_path} SUBCOMMAND [ARGS]..."
     if gmeta and gmeta.workflow:
         usage += f" | WORKFLOW: {gmeta.workflow}"
-    prog = (ctx.find_root().info_name or "gembridge").strip()
+    prog = (ctx.find_root().info_name or "gemdelegate").strip()
     out = [f"NAME: {ctx.command_path} — {summary}", usage, "", "SUBCOMMANDS"]
     for name in group.list_commands(ctx):
         sub = group.get_command(ctx, name)
@@ -407,7 +407,7 @@ def format_root_json(group: click.Group, ctx: click.Context) -> str:
     group_meta: dict[str, GroupMeta] = _CATALOG["group_meta"]  # type: ignore[assignment]
     workflows: tuple[tuple[str, str], ...] = _CATALOG["workflows"]  # type: ignore[assignment]
     contract: tuple[tuple[str, str], ...] = _CATALOG["contract_gotchas"]  # type: ignore[assignment]
-    prog = ctx.info_name or "gembridge"
+    prog = ctx.info_name or "gemdelegate"
     cmds: list[dict[str, object]] = []
     for name in group.list_commands(ctx):
         sub = group.get_command(ctx, name)

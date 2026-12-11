@@ -1,4 +1,4 @@
-"""prompt.py: prompt input resolution and @Gembridge prefix formatting."""
+"""prompt.py: prompt input resolution and @Gemdelegate prefix formatting."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 from typing import NamedTuple, TextIO
 
-from .errors import GembridgeError
+from .errors import GemdelegateError
 
 
 class PreparedPrompt(NamedTuple):
@@ -22,7 +22,7 @@ def _read_prompt_text(
     stdin: TextIO,
 ) -> str:
     if prompt_arg is not None and prompt_arg != "-" and prompt_file is not None:
-        raise GembridgeError(
+        raise GemdelegateError(
             "INVALID_INPUT",
             "cannot pass both positional PROMPT and --prompt-file",
             "pass either PROMPT or --prompt-file",
@@ -31,7 +31,7 @@ def _read_prompt_text(
         try:
             return prompt_file.read_text(encoding="utf-8").strip()
         except OSError as exc:
-            raise GembridgeError(
+            raise GemdelegateError(
                 "INVALID_INPUT",
                 f"cannot read prompt file {prompt_file}: {exc}",
                 "verify the file path and permissions",
@@ -44,12 +44,12 @@ def _read_prompt_text(
     if not is_tty:
         return stdin.read().strip()
     if no_input:
-        raise GembridgeError(
+        raise GemdelegateError(
             "INVALID_INPUT",
             "no prompt provided under --no-input",
             "pass PROMPT, --prompt-file PATH, or pipe stdin",
         )
-    raise GembridgeError(
+    raise GemdelegateError(
         "INVALID_INPUT",
         "no prompt provided",
         "pass PROMPT, --prompt-file PATH, or pipe stdin",
@@ -69,7 +69,7 @@ def prepare_prompt(
     stream = stdin if stdin is not None else sys.stdin
     raw = _read_prompt_text(prompt_arg, prompt_file, no_input, stream)
     if not raw:
-        raise GembridgeError(
+        raise GemdelegateError(
             "INVALID_INPUT",
             "prompt cannot be empty or whitespace-only",
             "provide a non-empty prompt",
@@ -77,5 +77,5 @@ def prepare_prompt(
     if no_prefix:
         return PreparedPrompt(raw_prompt=raw, final_prompt=raw, repo_path=None)
     resolved_repo = str((repo_path or cwd or Path.cwd()).expanduser().resolve())
-    formatted = f"@Gembridge  Repo path is: {resolved_repo}\n{raw}"
+    formatted = f"@Gemdelegate  Repo path is: {resolved_repo}\n{raw}"
     return PreparedPrompt(raw_prompt=raw, final_prompt=formatted, repo_path=resolved_repo)

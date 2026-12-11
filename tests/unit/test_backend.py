@@ -5,15 +5,15 @@ import json
 
 import pytest
 
-from gembridge.backend import (
+from gemdelegate.backend import (
     WEBRTC_DISABLE_INIT_SCRIPT,
     FakeBackend,
     build_chromium_args,
     patch_webrtc_preferences,
 )
-from gembridge.config import SelectorsConfig
-from gembridge.errors import GembridgeError
-from gembridge.selectors import build_selectors
+from gemdelegate.config import SelectorsConfig
+from gemdelegate.errors import GemdelegateError
+from gemdelegate.selectors import build_selectors
 
 
 def test_chromium_args_include_proxy_and_webrtc_disable():
@@ -69,8 +69,8 @@ def test_fake_backend_streaming_and_error():
     assert res.response == "Hello world!"
     assert res.model is None
 
-    fb_err = FakeBackend(chunks=["part1"], fail_after_chunks=GembridgeError("RESPONSE_TIMEOUT", "timed out", "retry"))
-    with pytest.raises(GembridgeError) as exc_info:
+    fb_err = FakeBackend(chunks=["part1"], fail_after_chunks=GemdelegateError("RESPONSE_TIMEOUT", "timed out", "retry"))
+    with pytest.raises(GemdelegateError) as exc_info:
         asyncio.run(
             fb_err.ask(
                 prompt="hi",
@@ -97,7 +97,7 @@ def test_verification_selectors_use_unquoted_substring_match():
 
 
 def test_first_visible_uses_wait_for_and_falls_back():
-    from gembridge.backend import PlaywrightBackend
+    from gemdelegate.backend import PlaywrightBackend
 
     calls: list[tuple[str, str, int]] = []
 
@@ -129,7 +129,7 @@ def test_first_visible_uses_wait_for_and_falls_back():
 def test_stop_browser_process_escalates_to_sigkill(monkeypatch):
     import signal
 
-    import gembridge.browser_cdp as cdp_mod
+    import gemdelegate.browser_cdp as cdp_mod
 
     sent: list[tuple[int, int]] = []
     monkeypatch.setattr(cdp_mod.os, "kill", lambda pid, sig: sent.append((pid, sig)))
@@ -142,7 +142,7 @@ def test_probe_cdp_ws_url_bypasses_ambient_http_proxy(monkeypatch):
     import http.server
     import threading
 
-    import gembridge.browser_cdp as cdp_mod
+    import gemdelegate.browser_cdp as cdp_mod
 
     class _Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self) -> None:
@@ -172,16 +172,16 @@ def test_probe_cdp_ws_url_bypasses_ambient_http_proxy(monkeypatch):
 
 
 def test_resolve_browser_binary_precedence_and_apparmor(monkeypatch):
-    import gembridge.browser_cdp as cdp_mod
+    import gemdelegate.browser_cdp as cdp_mod
 
-    monkeypatch.delenv("GEMBRIDGE_BROWSER_BINARY", raising=False)
+    monkeypatch.delenv("GEMDELEGATE_BROWSER_BINARY", raising=False)
     monkeypatch.setattr(cdp_mod, "is_apparmor_userns_restricted", lambda: True)
     monkeypatch.setattr(cdp_mod, "find_system_chromium", lambda: "/usr/bin/google-chrome")
 
     assert cdp_mod.resolve_browser_binary("/custom/chrome", "/pw/chrome") == "/custom/chrome"
-    monkeypatch.setenv("GEMBRIDGE_BROWSER_BINARY", "/env/chrome")
+    monkeypatch.setenv("GEMDELEGATE_BROWSER_BINARY", "/env/chrome")
     assert cdp_mod.resolve_browser_binary("", "/pw/chrome") == "/env/chrome"
-    monkeypatch.delenv("GEMBRIDGE_BROWSER_BINARY")
+    monkeypatch.delenv("GEMDELEGATE_BROWSER_BINARY")
     # Under AppArmor userns restriction, system Chrome is preferred over Playwright's Chromium
     assert cdp_mod.resolve_browser_binary("", "/pw/chrome") == "/usr/bin/google-chrome"
     # Without AppArmor restriction, Playwright's Chromium is used
@@ -198,7 +198,7 @@ def test_chromium_args_password_store_toggle():
 
 
 def test_launch_standalone_login_has_no_cdp_or_automation_flags(monkeypatch, tmp_path):
-    import gembridge.browser_cdp as cdp_mod
+    import gemdelegate.browser_cdp as cdp_mod
 
     captured: dict[str, object] = {}
 
@@ -239,7 +239,7 @@ def test_launch_standalone_login_has_no_cdp_or_automation_flags(monkeypatch, tmp
 def test_launch_standalone_login_timeout_and_nonzero_exit(monkeypatch, tmp_path):
     import subprocess
 
-    import gembridge.browser_cdp as cdp_mod
+    import gemdelegate.browser_cdp as cdp_mod
 
     stopped: list[int] = []
     monkeypatch.setattr(cdp_mod, "stop_browser_process", lambda pid: stopped.append(pid))
@@ -251,7 +251,7 @@ def test_launch_standalone_login_timeout_and_nonzero_exit(monkeypatch, tmp_path)
             raise subprocess.TimeoutExpired(cmd=["chrome"], timeout=1.0)
 
     monkeypatch.setattr(cdp_mod.subprocess, "Popen", lambda *a, **kw: _TimeoutProc())
-    with pytest.raises(GembridgeError) as exc_info:
+    with pytest.raises(GemdelegateError) as exc_info:
         cdp_mod.launch_standalone_login(
             tmp_path,
             url="https://gemini.google.com/app",
@@ -270,7 +270,7 @@ def test_launch_standalone_login_timeout_and_nonzero_exit(monkeypatch, tmp_path)
             return 1
 
     monkeypatch.setattr(cdp_mod.subprocess, "Popen", lambda *a, **kw: _CrashProc())
-    with pytest.raises(GembridgeError) as exc_info2:
+    with pytest.raises(GemdelegateError) as exc_info2:
         cdp_mod.launch_standalone_login(
             tmp_path,
             url="https://gemini.google.com/app",
@@ -284,8 +284,8 @@ def test_launch_standalone_login_timeout_and_nonzero_exit(monkeypatch, tmp_path)
 
 
 def test_headed_login_wraps_launch_failure_as_browser_launch_failed(monkeypatch, tmp_path):
-    import gembridge.browser_cdp as cdp_mod
-    from gembridge.backend import PlaywrightBackend
+    import gemdelegate.browser_cdp as cdp_mod
+    from gemdelegate.backend import PlaywrightBackend
 
     def _boom(*args: object, **kwargs: object) -> object:
         raise OSError("No usable sandbox!")
@@ -293,7 +293,7 @@ def test_headed_login_wraps_launch_failure_as_browser_launch_failed(monkeypatch,
     monkeypatch.setattr(cdp_mod.subprocess, "Popen", _boom)
 
     be = PlaywrightBackend()
-    with pytest.raises(GembridgeError) as exc_info:
+    with pytest.raises(GemdelegateError) as exc_info:
         asyncio.run(
             be.headed_login(
                 profile_dir=tmp_path,

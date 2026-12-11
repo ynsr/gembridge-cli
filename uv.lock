@@ -240,7 +240,7 @@ wheels = [
 ]
 
 [[package]]
-name = "gembridge"
+name = "gemdelegate"
 source = { editable = "." }
 dependencies = [
     { name = "filelock" },

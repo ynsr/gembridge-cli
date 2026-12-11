@@ -1,5 +1,5 @@
 [project]
-name = "gembridge"
+name = "gemdelegate"
 dynamic = ["version"]
 description = "Human-first, agent-capable CLI for gemini.google.com via standalone Chromium + CDP."
 readme = "README.md"
@@ -17,7 +17,8 @@ dependencies = [
 ]
 
 [project.scripts]
-gembridge = "gembridge.cli:main"
+gmd = "gemdelegate.cli:main"
+gemdelegate = "gemdelegate.cli:main"
 
 [dependency-groups]
 dev = ["mypy>=1.18", "pytest>=8.4", "pytest-cov>=6.0", "ruff>=0.14"]
@@ -27,17 +28,17 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.version]
-path = "src/gembridge/__init__.py"
+path = "src/gemdelegate/__init__.py"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/gembridge"]
+packages = ["src/gemdelegate"]
 
 [tool.ruff]
 line-length = 120
 target-version = "py312"
 
 [tool.ruff.lint.per-file-ignores]
-"src/gembridge/cli.py" = ["E402"]
+"src/gemdelegate/cli.py" = ["E402"]
 "tests/conftest.py" = ["E402"]
 
 [tool.ruff.lint]

@@ -13,7 +13,7 @@ import httpx
 from filelock import FileLock
 
 from .config import Config, ProfileConfig, state_dir
-from .errors import GembridgeError
+from .errors import GemdelegateError
 
 
 class TimezoneResult(NamedTuple):
@@ -31,7 +31,13 @@ def resolve_expected_timezone(
     env: Mapping[str, str] | None = None,
 ) -> str:
     environ = env if env is not None else os.environ
-    for item in (cli_tz, environ.get("GEMBRIDGE_TIMEZONE"), profile.timezone if profile else None, cfg.proxy.timezone):
+    candidates = (
+        cli_tz,
+        environ.get("GEMDELEGATE_TIMEZONE"),
+        profile.timezone if profile else None,
+        cfg.proxy.timezone,
+    )
+    for item in candidates:
         if item and item.strip():
             return item.strip()
     return "America/New_York"
@@ -76,7 +82,7 @@ def _query_geoip(
                 errors.append(f"{url}: missing timezone field")
             except Exception as exc:
                 errors.append(f"{url}: {exc}")
-    raise GembridgeError(
+    raise GemdelegateError(
         "TIMEZONE_CHECK_FAILED",
         f"could not determine proxy IP timezone ({'; '.join(errors)})",
         "check proxy internet connectivity or configure [proxy].geoip_urls",
@@ -138,7 +144,7 @@ def verify_timezone(
             cache_path.write_text(json.dumps(cache, indent=2), encoding="utf-8")
 
     if cfg.proxy.timezone_mode == "strict" and detected_tz != expected_tz:
-        raise GembridgeError(
+        raise GemdelegateError(
             "TIMEZONE_MISMATCH",
             f"proxy IP timezone {detected_tz!r} (IP {ip or 'unknown'}) != expected {expected_tz!r}",
             "update your proxy exit node, pass --timezone, or set timezone_mode = 'auto'",

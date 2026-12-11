@@ -13,7 +13,7 @@ from rich.console import Console
 from rich.markdown import Markdown
 from rich.table import Table
 
-from .errors import GembridgeError
+from .errors import GemdelegateError
 from .runner import AskResult
 
 
@@ -161,7 +161,7 @@ def emit_records(
 
 
 def emit_error(
-    err: GembridgeError,
+    err: GemdelegateError,
     *,
     json_mode: bool,
     no_color: bool = False,

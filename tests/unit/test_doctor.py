@@ -7,9 +7,9 @@ import threading
 
 import httpx
 
-from gembridge.backend import FakeBackend
-from gembridge.config import Config, ProfileConfig
-from gembridge.doctor import run_doctor
+from gemdelegate.backend import FakeBackend
+from gemdelegate.config import Config, ProfileConfig
+from gemdelegate.doctor import run_doctor
 
 
 def _start_socks5_stub() -> tuple[socket.socket, int]:
@@ -34,8 +34,8 @@ def _start_socks5_stub() -> tuple[socket.socket, int]:
 
 
 def test_doctor_reports_missing_when_proxy_down(monkeypatch, tmp_path):
-    monkeypatch.setenv("GEMBRIDGE_CONFIG_DIR", str(tmp_path / "cfg"))
-    monkeypatch.setenv("GEMBRIDGE_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
     cfg = Config(default_profile="p1", profiles={"p1": ProfileConfig(type="free", user_data_dir=str(tmp_path / "p1"))})
     cfg.proxy.url = "socks5://127.0.0.1:1"
     ok, checks = run_doctor(cfg, backend=FakeBackend())
@@ -44,8 +44,8 @@ def test_doctor_reports_missing_when_proxy_down(monkeypatch, tmp_path):
 
 
 def test_doctor_reports_ok_when_proxy_tz_and_auth_pass(monkeypatch, tmp_path):
-    monkeypatch.setenv("GEMBRIDGE_CONFIG_DIR", str(tmp_path / "cfg"))
-    monkeypatch.setenv("GEMBRIDGE_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
     fake_chrome = tmp_path / "chrome"
     fake_chrome.write_text("#!/bin/sh\n", encoding="utf-8")
     pdir = tmp_path / "p1"
@@ -81,10 +81,10 @@ def test_doctor_reports_ok_when_proxy_tz_and_auth_pass(monkeypatch, tmp_path):
 def test_doctor_fails_on_zero_profiles_bad_perms_and_missing_chromium(monkeypatch, tmp_path):
     import stat
 
-    import gembridge.doctor as doctor_mod
+    import gemdelegate.doctor as doctor_mod
 
-    monkeypatch.setenv("GEMBRIDGE_CONFIG_DIR", str(tmp_path / "cfg"))
-    monkeypatch.setenv("GEMBRIDGE_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.setattr(doctor_mod, "_find_playwright_chromium", lambda: "")
     monkeypatch.setattr(doctor_mod, "resolve_browser_binary", lambda configured="", pw="": configured or pw)
 

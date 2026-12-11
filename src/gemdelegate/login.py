@@ -6,7 +6,7 @@ import asyncio
 from pathlib import Path
 
 from .backend import GeminiBackend, PlaywrightBackend
-from .errors import GembridgeError
+from .errors import GemdelegateError
 from .locking import acquire_all_slots
 
 
@@ -50,10 +50,10 @@ def run_login(
                 )
             )
             if not ok:
-                raise GembridgeError(
+                raise GemdelegateError(
                     "LOGIN_REQUIRED",
                     f"profile {profile_name!r} is still not authenticated after login",
-                    f"run `gembridge login --profile {profile_name}` and sign in before closing the window",
+                    f"run `gemdelegate login --profile {profile_name}` and sign in before closing the window",
                 )
             return True
         finally:

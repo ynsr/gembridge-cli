@@ -29,11 +29,11 @@ ERROR_EXIT_CODES: dict[str, int] = {
 
 
 def exit_code_for(code: str) -> int:
-    """Return process exit code (1..4) for a symbolic Gembridge error code."""
+    """Return process exit code (1..4) for a symbolic Gemdelegate error code."""
     return ERROR_EXIT_CODES.get(code, EXIT_ERROR)
 
 
-class GembridgeError(Exception):
+class GemdelegateError(Exception):
     """Domain error with machine code, human message, and recovery hint."""
 
     def __init__(self, code: str, message: str, hint: str = "", exit_code: int | None = None) -> None:

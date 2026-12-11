@@ -14,7 +14,7 @@ import httpx
 
 from .backend import GeminiBackend, PlaywrightBackend
 from .config import Config, ProfileConfig, ProfileType
-from .errors import EXIT_PARTIAL, GembridgeError
+from .errors import EXIT_PARTIAL, GemdelegateError
 from .locking import active_slot_count
 from .pool import resolve_and_acquire_profile, resolve_profile_for_status
 from .prompt import prepare_prompt
@@ -50,7 +50,7 @@ def resolve_model(
     env: Mapping[str, str] | None = None,
 ) -> str | None:
     environ = env if env is not None else os.environ
-    for item in (cli_model, environ.get("GEMBRIDGE_MODEL"), profile.default_model):
+    for item in (cli_model, environ.get("GEMDELEGATE_MODEL"), profile.default_model):
         if item and item.strip():
             return item.strip()
     return None
@@ -143,9 +143,9 @@ def execute_ask(
                     on_delta=delta_cb,
                 )
             )
-        except GembridgeError as exc:
+        except GemdelegateError as exc:
             if emitted_any:
-                raise GembridgeError(
+                raise GemdelegateError(
                     "PARTIAL_RESPONSE",
                     f"{exc.message} (partial stream emitted)",
                     exc.hint,

@@ -12,7 +12,7 @@ from pathlib import Path
 import pydantic
 from filelock import FileLock, Timeout
 
-from .errors import GembridgeError
+from .errors import GemdelegateError
 
 
 class BrowserMetadata(pydantic.BaseModel):
@@ -50,7 +50,7 @@ def ensure_profile_dir(profile_dir: Path) -> None:
         os.chmod(profile_dir, 0o700)
     mode = stat.S_IMODE(profile_dir.stat().st_mode)
     if mode != 0o700:
-        raise GembridgeError(
+        raise GemdelegateError(
             "CONFIG_ERROR",
             f"profile dir {profile_dir} has mode {oct(mode)}, expected 0o700",
             f"chmod 700 {profile_dir}",
@@ -80,7 +80,7 @@ def acquire_slot(profile_dir: Path, max_concurrency: int, wait_s: float) -> Slot
         if lease is not None:
             return lease
         if time.monotonic() >= deadline:
-            raise GembridgeError(
+            raise GemdelegateError(
                 "PROFILE_BUSY",
                 f"all {max_concurrency} concurrency slots for {profile_dir.name} are busy",
                 "wait for active requests to finish or add another profile",
@@ -100,7 +100,7 @@ def acquire_all_slots(profile_dir: Path, max_concurrency: int, wait_s: float) ->
             try:
                 lock.acquire()
             except Timeout as exc:
-                raise GembridgeError(
+                raise GemdelegateError(
                     "PROFILE_BUSY",
                     f"profile {profile_dir.name} has active requests; cannot acquire exclusive login lock",
                     "wait for active requests to finish before running login",
@@ -135,7 +135,7 @@ def browser_lock(profile_dir: Path, wait_s: float = 30.0) -> Iterator[FileLock]:
     try:
         lock.acquire()
     except Timeout as exc:
-        raise GembridgeError(
+        raise GemdelegateError(
             "PROFILE_BUSY",
             f"timed out waiting for browser lock on {profile_dir.name}",
             "retry shortly",

@@ -1,4 +1,4 @@
-"""cli_profile.py: profile management subcommands for gembridge CLI."""
+"""cli_profile.py: profile management subcommands for gemdelegate CLI."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from .config import (
     resolve_profile_dir,
     use_profile,
 )
-from .errors import GembridgeError
+from .errors import GemdelegateError
 from .output import emit_records
 
 PROFILE_COLUMNS = ["name", "type", "default_model", "max_concurrency", "enabled", "user_data_dir", "imported"]
@@ -57,7 +57,7 @@ def parse_profile_type(value: str | None) -> ProfileType | None:
         return None
     low = value.strip().lower()
     if low not in {"free", "paid"}:
-        raise GembridgeError("INVALID_INPUT", f"invalid profile type {value!r}", "use 'free' or 'paid'")
+        raise GemdelegateError("INVALID_INPUT", f"invalid profile type {value!r}", "use 'free' or 'paid'")
     return cast(ProfileType, low)
 
 
@@ -70,7 +70,7 @@ NoColor = Annotated[
         help="Disable styling (honors NO_COLOR/TERM=dumb)",
     ),
 ]
-OutputOpt = Annotated[str | None, typer.Option("--output", "-o", help="Output format", envvar="GEMBRIDGE_OUTPUT")]
+OutputOpt = Annotated[str | None, typer.Option("--output", "-o", help="Output format", envvar="GEMDELEGATE_OUTPUT")]
 JsonFlag = Annotated[bool, typer.Option("--json", help="Emit JSON output")]
 
 
@@ -108,7 +108,9 @@ def profile_show(
     """Show details for a single profile."""
     cfg = load_config()
     if name not in cfg.profiles:
-        raise GembridgeError("PROFILE_NOT_FOUND", f"profile {name!r} does not exist", "run `gembridge profile list`")
+        raise GemdelegateError(
+            "PROFILE_NOT_FOUND", f"profile {name!r} does not exist", "run `gemdelegate profile list`"
+        )
     prof = cfg.profiles[name]
     record = {
         "name": name,
@@ -200,10 +202,10 @@ def profile_remove(
 ) -> None:
     """Remove a profile (--dry-run previews; --yes/--force executes)."""
     if name is None:
-        raise GembridgeError(
+        raise GemdelegateError(
             "INVALID_INPUT",
             "profile name is required",
-            "run `gembridge profile remove <name> --dry-run` (see `gembridge profile list`)",
+            "run `gemdelegate profile remove <name> --dry-run` (see `gemdelegate profile list`)",
         )
     if dry_run:
         cfg = load_config()
@@ -226,7 +228,7 @@ def profile_remove(
             print(f"dry-run: would remove profile '{name}' [{status_note}]")
         return
     if not yes:
-        raise GembridgeError(
+        raise GemdelegateError(
             "INVALID_INPUT",
             f"refusing to remove profile {name!r} without --yes/--force",
             "pass --dry-run to preview or --yes to confirm",

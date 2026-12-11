@@ -14,7 +14,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from .errors import GembridgeError
+from .errors import GemdelegateError
 from .locking import (
     BrowserMetadata,
     active_slot_count,
@@ -66,7 +66,7 @@ def resolve_browser_binary(configured: str = "", playwright_executable: str = ""
     """Resolve the Chromium binary to launch, preferring system Chrome under AppArmor userns restrictions."""
     if configured:
         return configured
-    env_bin = os.environ.get("GEMBRIDGE_BROWSER_BINARY", "").strip()
+    env_bin = os.environ.get("GEMDELEGATE_BROWSER_BINARY", "").strip()
     if env_bin:
         return env_bin
     if is_apparmor_userns_restricted():
@@ -177,7 +177,7 @@ def spawn_cdp_browser(
     patch_webrtc_preferences(profile_dir)
     exe = browser_binary
     if not exe:
-        raise GembridgeError(
+        raise GemdelegateError(
             "BROWSER_LAUNCH_FAILED",
             "Chromium executable path is empty",
             "verify Playwright Chromium is installed (`playwright install chromium`)",
@@ -209,10 +209,10 @@ def spawn_cdp_browser(
                 msg = f"Chromium exited immediately with code {proc.returncode}"
                 if detail:
                     msg = f"{msg}: {detail}"
-                raise GembridgeError(
+                raise GemdelegateError(
                     "BROWSER_LAUNCH_FAILED",
                     msg,
-                    "install google-chrome or set browser_binary / GEMBRIDGE_BROWSER_BINARY",
+                    "install google-chrome or set browser_binary / GEMDELEGATE_BROWSER_BINARY",
                 )
             if devtools_file.exists():
                 lines = devtools_file.read_text(encoding="utf-8").splitlines()
@@ -227,7 +227,7 @@ def spawn_cdp_browser(
         stderr_tmp.close()
     if not ws_url:
         stop_browser_process(proc.pid)
-        raise GembridgeError(
+        raise GemdelegateError(
             "BROWSER_LAUNCH_FAILED",
             "timed out waiting for Chromium CDP endpoint",
             "verify Playwright Chromium is installed (`playwright install chromium`)",
@@ -287,10 +287,10 @@ def launch_standalone_login(
     """Launch a standalone browser without Playwright/CDP flags so Google sign-in succeeds."""
     patch_webrtc_preferences(profile_dir)
     if not browser_binary:
-        raise GembridgeError(
+        raise GemdelegateError(
             "BROWSER_LAUNCH_FAILED",
             "Chromium executable path is empty",
-            "install google-chrome or brave-browser, or set browser_binary / GEMBRIDGE_BROWSER_BINARY",
+            "install google-chrome or brave-browser, or set browser_binary / GEMDELEGATE_BROWSER_BINARY",
         )
     args = build_chromium_args(proxy_url, extra_args, remote_debugging_port=None, password_store=password_store)
     args.extend([f"--user-data-dir={profile_dir}", url])
@@ -306,16 +306,16 @@ def launch_standalone_login(
                 stderr=stderr_tmp,
             )
         except OSError as exc:
-            raise GembridgeError(
+            raise GemdelegateError(
                 "BROWSER_LAUNCH_FAILED",
                 f"failed to launch login browser ({browser_binary}): {exc}",
-                "install google-chrome or brave-browser, or set browser_binary / GEMBRIDGE_BROWSER_BINARY",
+                "install google-chrome or brave-browser, or set browser_binary / GEMDELEGATE_BROWSER_BINARY",
             ) from exc
         try:
             rc = proc.wait(timeout=timeout_s)
         except subprocess.TimeoutExpired as exc:
             stop_browser_process(proc.pid)
-            raise GembridgeError(
+            raise GemdelegateError(
                 "BROWSER_LAUNCH_FAILED",
                 f"login window timed out after {timeout_s}s",
                 "close the browser window after signing in to complete login",
@@ -325,10 +325,10 @@ def launch_standalone_login(
             msg = f"login browser exited with code {rc}"
             if detail:
                 msg = f"{msg}: {detail}"
-            raise GembridgeError(
+            raise GemdelegateError(
                 "BROWSER_LAUNCH_FAILED",
                 msg,
-                "install google-chrome or brave-browser, or set browser_binary / GEMBRIDGE_BROWSER_BINARY",
+                "install google-chrome or brave-browser, or set browser_binary / GEMDELEGATE_BROWSER_BINARY",
             )
     finally:
         stderr_tmp.close()

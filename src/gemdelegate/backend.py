@@ -29,7 +29,7 @@ from .browser_cdp import (
     patch_webrtc_preferences as patch_webrtc_preferences,
 )
 from .config import SelectorsConfig
-from .errors import GembridgeError
+from .errors import GemdelegateError
 from .selectors import SelectorSet, build_selectors
 
 GEMINI_APP_URL = "https://gemini.google.com/app"
@@ -37,7 +37,7 @@ GEMINI_APP_URL = "https://gemini.google.com/app"
 WEBRTC_DISABLE_INIT_SCRIPT = """
 (() => {
   const blocked = function() {
-    throw new DOMException("WebRTC is disabled by gembridge", "NotSupportedError");
+    throw new DOMException("WebRTC is disabled by gemdelegate", "NotSupportedError");
   };
   try {
     Object.defineProperty(window, "RTCPeerConnection", { value: blocked, writable: false });
@@ -97,8 +97,8 @@ class FakeBackend(GeminiBackend):
         chunks: list[str] | None = None,
         chat_url: str = "https://gemini.google.com/app/fake123",
         authenticated: bool = True,
-        fail_after_chunks: GembridgeError | None = None,
-        fail_before_stream: GembridgeError | None = None,
+        fail_after_chunks: GemdelegateError | None = None,
+        fail_before_stream: GemdelegateError | None = None,
     ) -> None:
         self.chunks = chunks if chunks is not None else ["Test response."]
         self.chat_url = chat_url
@@ -119,7 +119,7 @@ class FakeBackend(GeminiBackend):
         if self.fail_before_stream is not None:
             raise self.fail_before_stream
         if not self.authenticated:
-            raise GembridgeError("LOGIN_REQUIRED", "session is not authenticated", "run `gembridge login`")
+            raise GemdelegateError("LOGIN_REQUIRED", "session is not authenticated", "run `gemdelegate login`")
         full: list[str] = []
         for chunk in self.chunks:
             full.append(chunk)
@@ -195,22 +195,24 @@ class PlaywrightBackend(GeminiBackend):
 
     async def _check_page_state(self, page: Any) -> None:
         if await self._first_visible(page, self.selectors.verification_indicator, timeout_ms=1000) is not None:
-            raise GembridgeError(
+            raise GemdelegateError(
                 "VERIFICATION_REQUIRED",
                 "Gemini requested human verification",
-                "run `gembridge login --profile <name>` to complete verification in a visible browser",
+                "run `gemdelegate login --profile <name>` to complete verification in a visible browser",
             )
         if await self._first_visible(page, self.selectors.sign_in_indicator, timeout_ms=1000) is not None:
-            raise GembridgeError(
+            raise GemdelegateError(
                 "LOGIN_REQUIRED",
                 "Gemini session is not logged in",
-                "run `gembridge login --profile <name>`",
+                "run `gemdelegate login --profile <name>`",
             )
 
     async def _select_model(self, page: Any, model: str) -> None:
         btn = await self._first_visible(page, self.selectors.model_picker_button, timeout_ms=5000)
         if btn is None:
-            raise GembridgeError("UI_SELECTOR_FAILED", "could not locate Gemini model picker", "check selectors config")
+            raise GemdelegateError(
+                "UI_SELECTOR_FAILED", "could not locate Gemini model picker", "check selectors config"
+            )
         await btn.click()
         await self._first_visible(page, self.selectors.model_option, timeout_ms=3000)
         target = model.strip().lower()
@@ -225,7 +227,7 @@ class PlaywrightBackend(GeminiBackend):
                 if target in text.lower():
                     await item.click()
                     return
-        raise GembridgeError(
+        raise GemdelegateError(
             "MODEL_NOT_FOUND",
             f"model {model!r} not found (available: {visible_labels})",
             "pass a valid --model or omit to use Gemini's default",
@@ -261,8 +263,8 @@ class PlaywrightBackend(GeminiBackend):
                 composer = await self._first_visible(page, self.selectors.composer, timeout_ms=10000)
                 if composer is None:
                     await self._check_page_state(page)
-                    raise GembridgeError(
-                        "UI_SELECTOR_FAILED", "prompt composer not found", "verify session with `gembridge status`"
+                    raise GemdelegateError(
+                        "UI_SELECTOR_FAILED", "prompt composer not found", "verify session with `gemdelegate status`"
                     )
 
                 if model is not None:
@@ -306,7 +308,7 @@ class PlaywrightBackend(GeminiBackend):
                         return AskResponse(response=emitted.strip(), model=model, chat_url=page.url)
                     await asyncio.sleep(poll_interval_ms / 1000.0)
 
-                raise GembridgeError(
+                raise GemdelegateError(
                     "RESPONSE_TIMEOUT", f"Gemini response timed out after {timeout_s}s", "increase --timeout"
                 )
             finally:

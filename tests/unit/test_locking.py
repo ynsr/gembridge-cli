@@ -1,11 +1,11 @@
-"""Unit tests for gembridge.locking: concurrency slot locks and browser metadata."""
+"""Unit tests for gemdelegate.locking: concurrency slot locks and browser metadata."""
 
 import os
 
 import pytest
 
-from gembridge.errors import GembridgeError
-from gembridge.locking import (
+from gemdelegate.errors import GemdelegateError
+from gemdelegate.locking import (
     BrowserMetadata,
     acquire_all_slots,
     acquire_slot,
@@ -27,7 +27,7 @@ def test_up_to_three_concurrent_slots_and_fourth_busy(tmp_path):
     assert active_slot_count(pdir, 3) == 3
     assert try_acquire_slot(pdir, 3) is None
 
-    with pytest.raises(GembridgeError) as exc_info:
+    with pytest.raises(GemdelegateError) as exc_info:
         acquire_slot(pdir, 3, wait_s=0.05)
     assert exc_info.value.code == "PROFILE_BUSY"
     assert exc_info.value.exit_code == 3
@@ -45,7 +45,7 @@ def test_up_to_three_concurrent_slots_and_fourth_busy(tmp_path):
 def test_acquire_all_slots_blocks_when_busy_and_succeeds_when_free(tmp_path):
     pdir = tmp_path / "prof"
     s0 = acquire_slot(pdir, 2, wait_s=0.1)
-    with pytest.raises(GembridgeError) as exc_info:
+    with pytest.raises(GemdelegateError) as exc_info:
         with acquire_all_slots(pdir, 2, wait_s=0.05):
             pass
     assert exc_info.value.code == "PROFILE_BUSY"
@@ -95,7 +95,7 @@ def test_live_browser_metadata_roundtrip_and_corrupt_cleanup(tmp_path):
 def test_browser_lock_and_is_pid_alive(tmp_path):
     pdir = tmp_path / "prof"
     with browser_lock(pdir, wait_s=0.5):
-        with pytest.raises(GembridgeError) as exc_info:
+        with pytest.raises(GemdelegateError) as exc_info:
             with browser_lock(pdir, wait_s=0.05):
                 pass
         assert exc_info.value.code == "PROFILE_BUSY"

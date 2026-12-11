@@ -10,7 +10,7 @@ from typing import NamedTuple
 from filelock import FileLock
 
 from .config import Config, ProfileConfig, ProfileType, resolve_profile_dir, state_dir
-from .errors import GembridgeError
+from .errors import GemdelegateError
 from .locking import SlotLease, acquire_slot, try_acquire_slot
 
 
@@ -45,35 +45,35 @@ def resolve_profile_for_status(
     profile_type: ProfileType | None = None,
 ) -> tuple[str, ProfileConfig, Path]:
     if profile_name and profile_type:
-        raise GembridgeError(
+        raise GemdelegateError(
             "INVALID_INPUT",
             "--profile and --profile-type are mutually exclusive",
             "pass either --profile <name> or --profile-type free|paid",
         )
     if profile_name:
         if profile_name not in cfg.profiles:
-            raise GembridgeError(
+            raise GemdelegateError(
                 "PROFILE_NOT_FOUND",
                 f"profile {profile_name!r} is not configured",
-                "run `gembridge profile list` or `gembridge profile add`",
+                "run `gemdelegate profile list` or `gemdelegate profile add`",
             )
         p = cfg.profiles[profile_name]
         return profile_name, p, resolve_profile_dir(profile_name, p)
     if profile_type:
         candidates = [(n, p) for n, p in cfg.profiles.items() if p.enabled and p.type == profile_type]
         if not candidates:
-            raise GembridgeError(
+            raise GemdelegateError(
                 "NO_PROFILE_AVAILABLE",
                 f"no enabled profile of type {profile_type!r} is configured",
-                f"add one with `gembridge profile add <name> --type {profile_type}`",
+                f"add one with `gemdelegate profile add <name> --type {profile_type}`",
             )
         n, p = candidates[0]
         return n, p, resolve_profile_dir(n, p)
     if not cfg.default_profile or cfg.default_profile not in cfg.profiles:
-        raise GembridgeError(
+        raise GemdelegateError(
             "CONFIG_ERROR",
             "no default profile configured",
-            "run `gembridge profile add <name> --type free|paid --set-default`",
+            "run `gemdelegate profile add <name> --type free|paid --set-default`",
         )
     p = cfg.profiles[cfg.default_profile]
     return cfg.default_profile, p, resolve_profile_dir(cfg.default_profile, p)
@@ -87,7 +87,7 @@ def resolve_and_acquire_profile(
     wait_s: float | None = None,
 ) -> AcquiredProfile:
     if profile_name and profile_type:
-        raise GembridgeError(
+        raise GemdelegateError(
             "INVALID_INPUT",
             "--profile and --profile-type are mutually exclusive",
             "pass either --profile <name> or --profile-type free|paid",
@@ -97,7 +97,7 @@ def resolve_and_acquire_profile(
     if profile_name or not profile_type:
         name, prof, pdir = resolve_profile_for_status(cfg, profile_name=profile_name)
         if not prof.enabled:
-            raise GembridgeError(
+            raise GemdelegateError(
                 "CONFIG_ERROR",
                 f"profile {name!r} is disabled",
                 "enable it in config.toml or choose another profile",
@@ -109,10 +109,10 @@ def resolve_and_acquire_profile(
         (n, p, resolve_profile_dir(n, p)) for n, p in cfg.profiles.items() if p.enabled and p.type == profile_type
     ]
     if not candidates:
-        raise GembridgeError(
+        raise GemdelegateError(
             "NO_PROFILE_AVAILABLE",
             f"no enabled profile of type {profile_type!r} is configured",
-            f"add one with `gembridge profile add <name> --type {profile_type}`",
+            f"add one with `gemdelegate profile add <name> --type {profile_type}`",
         )
 
     sdir = state_dir()
@@ -134,7 +134,7 @@ def resolve_and_acquire_profile(
                     _save_rr_state(rr_path, state)
                     return AcquiredProfile(name=name, profile=prof, profile_dir=pdir, lease=maybe_lease)
         if time.monotonic() >= deadline:
-            raise GembridgeError(
+            raise GemdelegateError(
                 "PROFILE_BUSY",
                 f"all enabled {profile_type!r} profiles are at max concurrency",
                 "wait for active requests to finish or add another profile of this type",

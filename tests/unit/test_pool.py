@@ -1,12 +1,12 @@
-"""Unit tests for gembridge.pool: profile resolution and round-robin concurrency pool."""
+"""Unit tests for gemdelegate.pool: profile resolution and round-robin concurrency pool."""
 
 import json
 
 import pytest
 
-from gembridge.config import Config, ProfileConfig
-from gembridge.errors import GembridgeError
-from gembridge.pool import resolve_and_acquire_profile, resolve_profile_for_status
+from gemdelegate.config import Config, ProfileConfig
+from gemdelegate.errors import GemdelegateError
+from gemdelegate.pool import resolve_and_acquire_profile, resolve_profile_for_status
 
 
 def _make_cfg(tmp_path) -> Config:
@@ -21,7 +21,7 @@ def _make_cfg(tmp_path) -> Config:
 
 
 def test_round_robin_rotates_and_skips_busy_profiles(monkeypatch, tmp_path):
-    monkeypatch.setenv("GEMBRIDGE_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
     cfg = _make_cfg(tmp_path)
 
     acq1 = resolve_and_acquire_profile(cfg, profile_type="free", wait_s=0.2)
@@ -30,7 +30,7 @@ def test_round_robin_rotates_and_skips_busy_profiles(monkeypatch, tmp_path):
     acq2 = resolve_and_acquire_profile(cfg, profile_type="free", wait_s=0.2)
     assert acq2.name == "free-b"
 
-    with pytest.raises(GembridgeError) as exc_info:
+    with pytest.raises(GemdelegateError) as exc_info:
         resolve_and_acquire_profile(cfg, profile_type="free", wait_s=0.05)
     assert exc_info.value.code == "PROFILE_BUSY"
     assert exc_info.value.exit_code == 3
@@ -43,7 +43,7 @@ def test_corrupt_rr_state_and_shrinking_pool_recover(monkeypatch, tmp_path):
     sdir = tmp_path / "state"
     sdir.mkdir(parents=True)
     (sdir / "rr_state.json").write_text("{bad json", encoding="utf-8")
-    monkeypatch.setenv("GEMBRIDGE_STATE_DIR", str(sdir))
+    monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(sdir))
     cfg = _make_cfg(tmp_path)
 
     acq = resolve_and_acquire_profile(cfg, profile_type="paid", wait_s=0.1)
@@ -58,12 +58,12 @@ def test_corrupt_rr_state_and_shrinking_pool_recover(monkeypatch, tmp_path):
 
 
 def test_no_profile_available_for_missing_type(monkeypatch, tmp_path):
-    monkeypatch.setenv("GEMBRIDGE_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
     cfg = Config(
         default_profile="free-a",
         profiles={"free-a": ProfileConfig(type="free", user_data_dir=str(tmp_path / "free-a"))},
     )
-    with pytest.raises(GembridgeError) as exc_info:
+    with pytest.raises(GemdelegateError) as exc_info:
         resolve_and_acquire_profile(cfg, profile_type="paid", wait_s=0.1)
     assert exc_info.value.code == "NO_PROFILE_AVAILABLE"
     assert exc_info.value.exit_code == 2
@@ -71,7 +71,7 @@ def test_no_profile_available_for_missing_type(monkeypatch, tmp_path):
 
 def test_mutually_exclusive_profile_flags_rejected(tmp_path):
     cfg = _make_cfg(tmp_path)
-    with pytest.raises(GembridgeError) as exc_info:
+    with pytest.raises(GemdelegateError) as exc_info:
         resolve_and_acquire_profile(cfg, profile_name="free-a", profile_type="free")
     assert exc_info.value.code == "INVALID_INPUT"
 
@@ -85,10 +85,10 @@ def test_resolve_profile_for_status_and_disabled_profile(tmp_path):
     assert prof.type == "free"
     assert pdir == (tmp_path / "free-a").resolve()
 
-    with pytest.raises(GembridgeError) as exc_info:
+    with pytest.raises(GemdelegateError) as exc_info:
         resolve_and_acquire_profile(cfg, profile_name="free-a", wait_s=0.1)
     assert exc_info.value.code == "CONFIG_ERROR"
 
-    with pytest.raises(GembridgeError) as missing_exc:
+    with pytest.raises(GemdelegateError) as missing_exc:
         resolve_profile_for_status(cfg, profile_name="nonexistent")
     assert missing_exc.value.code == "PROFILE_NOT_FOUND"

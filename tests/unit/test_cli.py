@@ -6,7 +6,7 @@ import json
 
 from typer.testing import CliRunner
 
-from gembridge.cli import app
+from gemdelegate.cli import app
 
 runner = CliRunner()
 
@@ -21,7 +21,7 @@ def test_help_and_help_json():
     res_json = runner.invoke(app, ["--help-json"])
     assert res_json.exit_code == 0
     data = json.loads(res_json.stdout)
-    assert data["name"] == "gembridge"
+    assert data["name"] == "gemdelegate"
     assert len(data["commands"]) >= 5
 
 
@@ -35,8 +35,8 @@ def test_schema_command():
 
 
 def test_profile_crud_and_csv_header(monkeypatch, tmp_path):
-    monkeypatch.setenv("GEMBRIDGE_CONFIG_DIR", str(tmp_path / "cfg"))
-    monkeypatch.setenv("GEMBRIDGE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("GEMDELEGATE_DATA_DIR", str(tmp_path / "data"))
 
     # Empty profile list in CSV still emits header row
     res_csv = runner.invoke(app, ["profile", "list", "-o", "csv"])
@@ -68,12 +68,12 @@ def test_profile_crud_and_csv_header(monkeypatch, tmp_path):
 def test_completions_show_bash():
     res = runner.invoke(app, ["completions", "show", "bash"])
     assert res.exit_code == 0
-    assert "_GEMBRIDGE_COMPLETE" in res.stdout
+    assert "_GEMDELEGATE_COMPLETE" in res.stdout
 
 
 def test_ask_command_and_spec_aliases(monkeypatch, tmp_path):
-    from gembridge import cli as cli_mod
-    from gembridge.runner import AskResult
+    from gemdelegate import cli as cli_mod
+    from gemdelegate.runner import AskResult
 
     captured: dict[str, object] = {}
 
@@ -90,7 +90,7 @@ def test_ask_command_and_spec_aliases(monkeypatch, tmp_path):
             completed_at="2026-12-10T00:00:00Z",
         )
 
-    monkeypatch.setenv("GEMBRIDGE_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(tmp_path / "cfg"))
     monkeypatch.setattr(cli_mod, "execute_ask", _fake_ask)
     prompt_file = tmp_path / "p.txt"
     prompt_file.write_text("hi", encoding="utf-8")
@@ -121,10 +121,10 @@ def test_ask_command_and_spec_aliases(monkeypatch, tmp_path):
 
 
 def test_status_and_doctor_commands(monkeypatch, tmp_path):
-    from gembridge import cli as cli_mod
-    from gembridge.runner import StatusResult
+    from gemdelegate import cli as cli_mod
+    from gemdelegate.runner import StatusResult
 
-    monkeypatch.setenv("GEMBRIDGE_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(tmp_path / "cfg"))
     seen: dict[str, object] = {}
 
     def _fake_status(cfg, **kwargs):
@@ -157,8 +157,8 @@ def test_status_and_doctor_commands(monkeypatch, tmp_path):
 
 
 def test_profile_add_spec_aliases(monkeypatch, tmp_path):
-    monkeypatch.setenv("GEMBRIDGE_CONFIG_DIR", str(tmp_path / "cfg"))
-    monkeypatch.setenv("GEMBRIDGE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("GEMDELEGATE_DATA_DIR", str(tmp_path / "data"))
     res = runner.invoke(
         app,
         [
@@ -180,10 +180,10 @@ def test_profile_add_spec_aliases(monkeypatch, tmp_path):
 
 
 def test_import_brave_removed_and_profile_list_flags_legacy_imported(monkeypatch, tmp_path):
-    from gembridge.config import add_profile
+    from gemdelegate.config import add_profile
 
-    monkeypatch.setenv("GEMBRIDGE_CONFIG_DIR", str(tmp_path / "cfg"))
-    monkeypatch.setenv("GEMBRIDGE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("GEMDELEGATE_DATA_DIR", str(tmp_path / "data"))
 
     res_removed = runner.invoke(app, ["profile", "import-brave", "--list"])
     assert res_removed.exit_code != 0

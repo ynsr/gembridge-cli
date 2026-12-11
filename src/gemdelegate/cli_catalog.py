@@ -1,4 +1,4 @@
-"""cli_catalog.py: help metadata catalog registration for gembridge CLI."""
+"""cli_catalog.py: help metadata catalog registration for gemdelegate CLI."""
 
 from __future__ import annotations
 
@@ -11,9 +11,9 @@ def register_cli_help_catalog() -> None:
         workflows=(
             (
                 "First-Time Setup",
-                "gembridge profile add work --type paid -> gembridge login -p work -> gembridge doctor",
+                "gemdelegate profile add work --type paid -> gemdelegate login -p work -> gemdelegate doctor",
             ),
-            ("Ask Gemini", "gembridge ask 'Explain this diff' --output json"),
+            ("Ask Gemini", "gemdelegate ask 'Explain this diff' --output json"),
         ),
         panel_order=("Core", "Management"),
         contract_gotchas=(
@@ -51,8 +51,8 @@ def register_cli_help_catalog() -> None:
                     " --type/--profile-type/--tier, --model/-m, --stream, --output/-o, --json"
                 ),
                 examples=(
-                    "gembridge ask 'Hello'",
-                    "gembridge ask --prompt-file prompt.txt --output json",
+                    "gemdelegate ask 'Hello'",
+                    "gemdelegate ask --prompt-file prompt.txt --output json",
                 ),
             ),
             "login": HelpMeta(
@@ -60,27 +60,27 @@ def register_cli_help_catalog() -> None:
                 panel="Core",
                 safety=("mutates-local", "mutates-remote"),
                 key_flags="--profile/-p, --proxy, --timezone, --timeout",
-                examples=("gembridge login --profile work",),
+                examples=("gemdelegate login --profile work",),
             ),
             "status": HelpMeta(
                 summary="Inspect proxy, timezone, auth, and slot status.",
                 panel="Core",
                 safety=("read-only",),
                 key_flags="--profile/-p, --type/--profile-type/--tier, --output/-o, --json",
-                examples=("gembridge status --json",),
+                examples=("gemdelegate status --json",),
             ),
             "doctor": HelpMeta(
                 summary="Run health checks (prints status: ok|missing).",
                 panel="Management",
                 safety=("read-only",),
                 key_flags="--output/-o, --json, --refresh-timezone",
-                examples=("gembridge doctor --json",),
+                examples=("gemdelegate doctor --json",),
             ),
             "schema": HelpMeta(
                 summary="Emit JSON Schema for config and result types.",
                 panel="Management",
                 safety=("read-only",),
-                examples=("gembridge schema",),
+                examples=("gemdelegate schema",),
             ),
             "profile": HelpMeta(summary="Manage browser profiles.", panel="Management"),
             "completions": HelpMeta(summary="Generate shell completion scripts.", panel="Management"),
@@ -88,26 +88,26 @@ def register_cli_help_catalog() -> None:
                 summary="List configured browser profiles.",
                 safety=("read-only",),
                 key_flags="--output/-o, --json",
-                examples=("gembridge profile list -o csv",),
+                examples=("gemdelegate profile list -o csv",),
             ),
             "profile show": HelpMeta(
                 summary="Show details for a profile.",
                 safety=("read-only",),
                 required="<name>",
-                examples=("gembridge profile show work --json",),
+                examples=("gemdelegate profile show work --json",),
             ),
             "profile add": HelpMeta(
                 summary="Add a new browser profile.",
                 safety=("mutates-local",),
                 required="<name>",
                 key_flags="--type, --model/-m/--default-model, --proxy, --default/--set-default",
-                examples=("gembridge profile add work --type paid --default",),
+                examples=("gemdelegate profile add work --type paid --default",),
             ),
             "profile use": HelpMeta(
                 summary="Set the default profile.",
                 safety=("mutates-local",),
                 required="<name>",
-                examples=("gembridge profile use work",),
+                examples=("gemdelegate profile use work",),
             ),
             "profile remove": HelpMeta(
                 summary="Remove a profile (--dry-run previews; --yes executes).",
@@ -115,15 +115,15 @@ def register_cli_help_catalog() -> None:
                 required="<name>",
                 key_flags="--dry-run, --yes/--force, --delete-data",
                 examples=(
-                    "gembridge profile remove demo --dry-run",
-                    "gembridge profile remove demo --yes",
+                    "gemdelegate profile remove demo --dry-run",
+                    "gemdelegate profile remove demo --yes",
                 ),
             ),
             "completions show": HelpMeta(
                 summary="Print shell completion script.",
                 safety=("read-only",),
                 required="<shell> (bash|zsh|fish)",
-                examples=("gembridge completions show bash",),
+                examples=("gemdelegate completions show bash",),
             ),
         },
     )
