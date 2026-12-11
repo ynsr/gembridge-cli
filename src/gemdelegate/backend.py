@@ -23,6 +23,7 @@ from .config import SelectorsConfig
 from .dom_extract import ensure_task_mode, read_new_response, snapshot_responses
 from .dom_inspect import IDENTITY_SELECTORS, dump_page_dom
 from .errors import GemdelegateError
+from .model_match import ReplyStability
 from .safety import read_identity_marker, verify_account_identity
 from .selectors import SelectorSet, build_selectors
 
@@ -65,6 +66,7 @@ class GeminiBackend(ABC):
         approval_tracker: ApprovalTracker | None = None, profile_name: str = "", task_id: str | None = None,
         on_delta: Callable[[str], None] | None = None, on_poll: Callable[[], AskResponse | None] | None = None,
         dump_dom_dir: Path | None = None,
+        nudge_prompt: str | None = None, nudge_wait_s: float = 0.0,
     ) -> AskResponse: ...
 
     @abstractmethod
@@ -113,11 +115,13 @@ class FakeBackend(GeminiBackend):
         approval_tracker: ApprovalTracker | None = None, profile_name: str = "", task_id: str | None = None,
         on_delta: Callable[[str], None] | None = None, on_poll: Callable[[], AskResponse | None] | None = None,
         dump_dom_dir: Path | None = None,
+        nudge_prompt: str | None = None, nudge_wait_s: float = 0.0,
     ) -> AskResponse:
         self.calls.append({
             "prompt": prompt, "model": model, "proxy_url": proxy_url, "timezone": timezone,
             "headed": headed, "webrtc_js_patch": webrtc_js_patch, "keep_alive": keep_alive,
             "approval_tracker": approval_tracker, "profile_name": profile_name, "task_id": task_id,
+            "nudge_prompt": nudge_prompt, "nudge_wait_s": nudge_wait_s,
         })
         if self.fail_before_stream is not None:
             raise self.fail_before_stream
@@ -342,6 +346,7 @@ class PlaywrightBackend(GeminiBackend):
         approval_tracker: ApprovalTracker | None = None, profile_name: str = "", task_id: str | None = None,
         on_delta: Callable[[str], None] | None = None, on_poll: Callable[[], AskResponse | None] | None = None,
         dump_dom_dir: Path | None = None,
+        nudge_prompt: str | None = None, nudge_wait_s: float = 0.0,
     ) -> AskResponse:
         from playwright.async_api import async_playwright
 
@@ -400,8 +405,11 @@ class PlaywrightBackend(GeminiBackend):
 
                 deadline = time.monotonic() + timeout_s
                 emitted = ""
+                pre_nudge_reply = ""
                 last_change = time.monotonic()
                 saw_response = False
+                nudged = False
+                stability = ReplyStability()
 
                 while time.monotonic() < deadline:
                     await self._check_page_state(page, http_statuses)
@@ -430,11 +438,43 @@ class PlaywrightBackend(GeminiBackend):
                         )
                     else:
                         card_visible = await self._any_visible_now(page, self.selectors.approval_card)
-                    if generating or tool_active or card_visible:
+                    busy = generating or tool_active or card_visible
+                    if on_poll is not None:
+                        if stability.observe(emitted, busy=busy, now=time.monotonic()):
+                            if nudge_prompt and not nudged:
+                                pre_nudge_reply = emitted
+                                before_count, _ = await snapshot_responses(page, self.selectors.response_container)
+                                nudge_composer = await self._first_visible(
+                                    page, self.selectors.composer, timeout_ms=5000
+                                )
+                                if nudge_composer is not None:
+                                    await nudge_composer.click()
+                                    await nudge_composer.fill(nudge_prompt)
+                                    nudge_send = await self._first_visible(
+                                        page, self.selectors.send_button, timeout_ms=3000
+                                    )
+                                    if nudge_send is not None:
+                                        await nudge_send.click()
+                                    else:
+                                        await nudge_composer.press("Enter")
+                                nudged = True
+                                stability.reset()
+                                emitted = ""
+                                saw_response = False
+                                last_change = time.monotonic()
+                                deadline = time.monotonic() + max(nudge_wait_s, 0.0)
+                            else:
+                                reply_text = (emitted or pre_nudge_reply).strip()
+                                return AskResponse(response=reply_text, model=model, chat_url=page.url)
+                    elif busy:
                         last_change = time.monotonic()
                     elif saw_response and (time.monotonic() - last_change) * 1000 >= settle_ms:
                         return AskResponse(response=emitted.strip(), model=model, chat_url=page.url)
                     await asyncio.sleep(poll_interval_ms / 1000.0)
+
+                if nudged:
+                    reply_text = (emitted or pre_nudge_reply).strip()
+                    return AskResponse(response=reply_text, model=model, chat_url=page.url)
 
                 raise GemdelegateError(
                     "RESPONSE_TIMEOUT", f"Gemini response timed out after {timeout_s}s", "increase --timeout"

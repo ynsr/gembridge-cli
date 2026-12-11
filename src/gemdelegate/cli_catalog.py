@@ -29,7 +29,7 @@ def register_cli_help_catalog() -> None:
             (
                 "Exit codes:",
                 "0=success | 1=error | 2=usage/config | 3=network/proxy | 4=partial"
-                " | 5=needs_human(halt,no-rotate) | 6=rate_limited(halt,no-rotate).",
+                " | 5=needs_human(halt,no-rotate) | 6=rate_limited(halt,no-rotate) | 7=completed_unreported.",
             ),
         ),
         group_meta={
@@ -54,7 +54,7 @@ def register_cli_help_catalog() -> None:
                 key_flags=(
                     "--file/-f/--prompt-file, --repo/--repo-path, --profile/-p,"
                     " --model/-m, --headed/--headless, --allow-dom-fallback, --approval-mode,"
-                    " --stream, --dump-dom, --output/-o, --json"
+                    " --no-nudge, --stream, --dump-dom, --output/-o, --json"
                 ),
                 constraints=(
                     "MCP pull mode by default; --allow-dom-fallback only on MCP hub errors."

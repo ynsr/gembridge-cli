@@ -18,6 +18,7 @@ from .backend import AskResponse, GeminiBackend, PlaywrightBackend
 from .config import ApprovalMode, Config, ProfileConfig
 from .errors import GemdelegateError
 from .locking import active_slot_count
+from .model_match import excerpt_text
 from .pacing import enforce_pacing, record_prompt_sent
 from .pool import resolve_and_acquire_profile, resolve_profile_for_status
 from .prompt import prepare_prompt
@@ -50,6 +51,7 @@ class AskResult(NamedTuple):
     changed_files: tuple[str, ...] = ()
     commands_run: tuple[str, ...] = ()
     untrusted: bool = True
+    reply_excerpt: str = ""
 
 
 class StatusResult(NamedTuple):
@@ -97,6 +99,7 @@ def execute_ask(
     headed: bool | None = None,
     allow_dom_fallback: bool = False,
     approval_mode: ApprovalMode | None = None,
+    no_nudge: bool = False,
     dump_dom: Path | None = None,
     cwd: Path | None = None,
     stdin: TextIO | None = None,
@@ -168,6 +171,8 @@ def execute_ask(
         reported: TaskReport | None = None
         prompt_to_send = prepared.final_prompt
         on_poll_cb: Callable[[], AskResponse | None] | None = None
+        nudge_prompt: str | None = None
+        nudge_wait_s = 0.0
 
         if use_mcp:
             repo_p = Path(prepared.repo_path) if prepared.repo_path else None
@@ -184,6 +189,12 @@ def execute_ask(
                     file=sys.stderr,
                 )
             prompt_to_send = build_wakeup_prompt(task.task_id, cfg.mcp.app_mention)
+            if cfg.mcp.nudge_enabled and not no_nudge:
+                nudge_prompt = (
+                    f"Please call {cfg.mcp.app_mention} gmd__report_task_done for task_id '{task.task_id}' "
+                    "now with your outcome and summary."
+                )
+                nudge_wait_s = cfg.mcp.nudge_wait_s
 
             def _poll_task() -> AskResponse | None:
                 nonlocal reported
@@ -225,6 +236,8 @@ def execute_ask(
                     task_id=task.task_id if task is not None else None,
                     on_delta=delta_cb,
                     on_poll=on_poll_cb,
+                    nudge_prompt=nudge_prompt,
+                    nudge_wait_s=nudge_wait_s,
                     **({"dump_dom_dir": dump_dom} if dump_dom is not None else {}),
                 )
             )
@@ -283,6 +296,7 @@ def execute_ask(
                 changed_files=(),
                 commands_run=(),
                 untrusted=True,
+                reply_excerpt=excerpt_text(ans.response),
             )
 
         return AskResult(

@@ -31,7 +31,7 @@ from .cli_profile import (
 from .config import ApprovalMode, Config, load_config
 from .doctor import run_doctor
 from .dom_inspect import render_text
-from .errors import EXIT_ERROR, GemdelegateError
+from .errors import EXIT_COMPLETED_UNREPORTED, EXIT_ERROR, GemdelegateError
 from .inspect_runner import execute_inspect
 from .login import run_login
 from .mcp_stdio import run_stdio_server
@@ -74,7 +74,7 @@ app = typer.Typer(
     help=(
         "CLI bridge to Gemini Web via standalone Chrome/Chromium/Brave + loopback CDP.\n\n"
         "Exit codes: 0 success, 1 error, 2 usage/config, 3 network/proxy, 4 partial, "
-        "5 needs_human, 6 rate_limited."
+        "5 needs_human, 6 rate_limited, 7 completed_unreported."
     ),
 )
 app.add_typer(profile_app, name="profile")
@@ -153,6 +153,10 @@ def ask_cmd(
         ApprovalModeArg | None,
         typer.Option("--approval-mode", help="MCP approval card policy (always_allow|allow_once|manual)"),
     ] = None,
+    no_nudge: Annotated[
+        bool,
+        typer.Option("--no-nudge", help="Disable deterministic MCP completion nudge"),
+    ] = False,
     stream: Annotated[bool, typer.Option("--stream", help="Stream response deltas")] = False,
     dump_dom: Annotated[
         Path | None,
@@ -194,6 +198,7 @@ def ask_cmd(
         headed=headed,
         allow_dom_fallback=allow_dom_fallback,
         approval_mode=cast(ApprovalMode, approval_mode.value) if approval_mode is not None else None,
+        no_nudge=no_nudge,
         dump_dom=dump_dom,
         on_start=_on_start if stream else None,
         on_delta=_on_delta if stream else None,
@@ -202,6 +207,8 @@ def ask_cmd(
         emit_stream_done(result, fmt=fmt)
     else:
         emit_ask_result(result, fmt, no_color=is_no_color())
+    if result.status == "completed_unreported":
+        raise typer.Exit(code=EXIT_COMPLETED_UNREPORTED)
 
 
 @app.command("login")
