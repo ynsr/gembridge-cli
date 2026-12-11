@@ -21,7 +21,7 @@ from .backend import AskResponse, GeminiBackend, PlaywrightBackend
 from .config import ApprovalMode, Config, ProfileConfig
 from .errors import GemdelegateError
 from .locking import active_slot_count
-from .model_match import excerpt_text
+from .model_match import DEFAULT_FALLBACK_MODEL, excerpt_text
 from .pacing import enforce_pacing, record_prompt_sent
 from .pool import AcquiredProfile, resolve_and_acquire_profile, resolve_profile_for_status
 from .prompt import prepare_prompt
@@ -75,12 +75,12 @@ def resolve_model(
     cli_model: str | None,
     profile: ProfileConfig,
     env: Mapping[str, str] | None = None,
-) -> str | None:
+) -> str:
     environ = env if env is not None else os.environ
     for item in (cli_model, environ.get("GEMDELEGATE_MODEL"), profile.default_model):
         if item and item.strip():
             return item.strip()
-    return None
+    return DEFAULT_FALLBACK_MODEL
 
 
 def _utc_iso() -> str:

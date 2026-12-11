@@ -6,6 +6,7 @@ import re
 
 _CANDIDATE_SPLIT_RE = re.compile(r"[,|]")
 _TOKEN_RE = re.compile(r"[a-z0-9]+(?:\.[a-z0-9]+)*")
+DEFAULT_FALLBACK_MODEL = "Neon, Hydrogen"
 
 
 class ReplyStability:

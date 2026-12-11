@@ -262,3 +262,105 @@ def test_select_model_rejects_lower_priority_candidate_still_shown():
     assert opt_pro_think.clicked is True
     assert exc2.value.code == "GATE_MISMATCH"
     assert exc2.value.exit_code == EXIT_GATE_MISMATCH == 13
+
+
+def test_select_model_multiline_options_and_fallback_neon_to_hydrogen():
+    be = PlaywrightBackend()
+
+    class _FakeBtn:
+        def __init__(self, state: dict[str, Any]) -> None:
+            self._state = state
+
+        async def click(self) -> None:
+            return None
+
+        async def inner_text(self) -> str:
+            return str(self._state["picker_label"])
+
+        async def get_attribute(self, name: str) -> str | None:
+            return f"Open mode picker, currently {self._state['picker_label']}" if name == "aria-label" else None
+
+    class _FakeOption:
+        def __init__(
+            self,
+            text: str,
+            picker_after: str,
+            state: dict[str, Any],
+            *,
+            aria_disabled: str | None = None,
+            visible: bool = True,
+        ) -> None:
+            self._text = text
+            self._picker_after = picker_after
+            self._state = state
+            self._aria_disabled = aria_disabled
+            self._visible = visible
+            self.clicked = False
+
+        async def is_visible(self) -> bool:
+            return self._visible
+
+        async def inner_text(self) -> str:
+            return self._text
+
+        async def get_attribute(self, name: str) -> str | None:
+            return self._aria_disabled if name == "aria-disabled" else None
+
+        async def click(self) -> None:
+            self.clicked = True
+            self._state["picker_label"] = self._picker_after
+
+    class _FakeOptionList:
+        def __init__(self, items: list[_FakeOption]) -> None:
+            self._items = items
+
+        async def count(self) -> int:
+            return len(self._items)
+
+        def nth(self, idx: int) -> _FakeOption:
+            return self._items[idx]
+
+    class _FakePage:
+        def __init__(self, state: dict[str, Any], opts: list[_FakeOption]) -> None:
+            self.state = state
+            self.btn = _FakeBtn(state)
+            self.opts = opts
+
+        def locator(self, sel: str) -> _FakeOptionList:
+            if sel == be.selectors.model_option[0]:
+                return _FakeOptionList(self.opts)
+            return _FakeOptionList([])
+
+    async def _first_vis(page: Any, selectors: tuple[str, ...], timeout_ms: int = 3000) -> Any:
+        if selectors == be.selectors.model_picker_button:
+            return page.btn
+        return next((o for o in page.opts if o._visible), None)
+
+    be._first_visible = _first_vis  # type: ignore[method-assign]
+
+    # Case 1: Neon available (2-line option) -> selects Neon, picker shows "Neon"
+    state1: dict[str, Any] = {"picker_label": "Hydrogen"}
+    opt_hidden = _FakeOption("Neon\nHidden item", "Neon", state1, visible=False)
+    opt_hydro = _FakeOption("Everyday help\n4 Hydrogen", "Hydrogen", state1)
+    opt_neon = _FakeOption("Deeper analysis\n4 Neon", "Neon", state1)
+    page1 = _FakePage(state1, [opt_hidden, opt_hydro, opt_neon])
+    asyncio.run(be._select_model(page1, "Neon, Hydrogen", verify_timeout_s=0.1, verify_poll_s=0.005))
+    assert opt_hidden.clicked is False
+    assert opt_neon.clicked is True
+    assert opt_hydro.clicked is False
+
+    # Case 2: Neon disabled on free plan -> falls back to Hydrogen
+    state2: dict[str, Any] = {"picker_label": "Auto"}
+    opt_hydro2 = _FakeOption("Everyday help\n4 Hydrogen", "Hydrogen", state2)
+    opt_neon2 = _FakeOption("Deeper analysis\n4 Neon", "Neon", state2, aria_disabled="true")
+    page2 = _FakePage(state2, [opt_hydro2, opt_neon2])
+    asyncio.run(be._select_model(page2, "Neon, Hydrogen", verify_timeout_s=0.1, verify_poll_s=0.005))
+    assert opt_neon2.clicked is False
+    assert opt_hydro2.clicked is True
+
+    # Case 3: Neon absent on free plan -> falls back to Hydrogen
+    state3: dict[str, Any] = {"picker_label": "Auto"}
+    opt_hydro3 = _FakeOption("Everyday help\n4 Hydrogen", "Hydrogen", state3)
+    page3 = _FakePage(state3, [opt_hydro3])
+    asyncio.run(be._select_model(page3, "Neon, Hydrogen", verify_timeout_s=0.1, verify_poll_s=0.005))
+    assert opt_hydro3.clicked is True

@@ -40,13 +40,15 @@ def _start_socks5_ok():
     return port, t, stop
 
 
-def test_resolve_model_precedence_and_none():
+def test_resolve_model_precedence_and_default_fallback():
+    from gemdelegate.model_match import DEFAULT_FALLBACK_MODEL
+
     prof_with = ProfileConfig(type="paid", default_model="Gemini 4 Neon")
     prof_none = ProfileConfig(type="free", default_model=None)
     assert resolve_model("Custom", prof_with, {"GEMDELEGATE_MODEL": "EnvModel"}) == "Custom"
     assert resolve_model(None, prof_with, {"GEMDELEGATE_MODEL": "EnvModel"}) == "EnvModel"
     assert resolve_model(None, prof_with, {}) == "Gemini 4 Neon"
-    assert resolve_model(None, prof_none, {}) is None
+    assert resolve_model(None, prof_none, {}) == DEFAULT_FALLBACK_MODEL == "Neon, Hydrogen"
 
 
 def test_execute_ask_streams_and_promotes_partial_error_to_exit_4(monkeypatch, tmp_path):
@@ -82,8 +84,8 @@ def test_execute_ask_streams_and_promotes_partial_error_to_exit_4(monkeypatch, t
         assert res.profile == "free-1"
         assert res.profile_type == "free"
         assert res.repo_path == str(tmp_path.resolve())
-        assert starts == [(None, "free-1", "free", str(tmp_path.resolve()))]
-        assert fb_ok.calls[0]["model"] is None
+        assert starts == [("Neon, Hydrogen", "free-1", "free", str(tmp_path.resolve()))]
+        assert fb_ok.calls[0]["model"] == "Neon, Hydrogen"
         assert active_slot_count(pdir, 3) == 0
 
         # Review Focus #5: error AFTER >=1 delta -> exit 4

@@ -332,12 +332,16 @@ class PlaywrightBackend(GeminiBackend):
             )
         await btn.click()
         await self._first_visible(page, self.selectors.model_option, timeout_ms=3000)
-        collected: list[tuple[Any, str, bool]] = []
+        collected: list[tuple[Any, str, str, bool]] = []
         available: list[tuple[str, bool]] = []
         for sel in self.selectors.model_option:
             items = page.locator(sel)
             for i in range(await items.count()):
                 item = items.nth(i)
+                if hasattr(item, "is_visible"):
+                    with contextlib.suppress(Exception):
+                        if not await item.is_visible():
+                            continue
                 inner_text = ""
                 with contextlib.suppress(Exception):
                     inner_text = await item.inner_text()
@@ -345,12 +349,13 @@ class PlaywrightBackend(GeminiBackend):
                 if hasattr(item, "get_attribute"):
                     with contextlib.suppress(Exception):
                         aria_label = await item.get_attribute("aria-label") or ""
-                label = extract_picker_model_label(inner_text, aria_label)
-                if not label:
+                full_label = " ".join(inner_text.split()) or " ".join(aria_label.split())
+                short_label = extract_picker_model_label(inner_text, aria_label)
+                if not full_label:
                     continue
                 enabled = await self._is_option_enabled(item)
-                collected.append((item, label, enabled))
-                available.append((label, enabled))
+                collected.append((item, short_label, full_label, enabled))
+                available.append((full_label, enabled))
         matched_idx = match_model_candidate(candidates, available)
         if matched_idx is None:
             raise GemdelegateError(
@@ -358,7 +363,7 @@ class PlaywrightBackend(GeminiBackend):
                 f"no selectable model matched {candidates!r} (available: {available})",
                 "pass a valid --model/--web-model or omit to use Gemini's default",
             )
-        chosen_item, chosen_label, _ = collected[matched_idx]
+        chosen_item, chosen_short, chosen_full, _ = collected[matched_idx]
         await chosen_item.click()
         deadline, label = time.monotonic() + max(verify_timeout_s, 0.0), ""
         while True:
@@ -375,14 +380,20 @@ class PlaywrightBackend(GeminiBackend):
                     with contextlib.suppress(Exception):
                         aria_label = await verified.get_attribute("aria-label") or ""
             label = extract_picker_model_label(inner_text, aria_label)
-            if label and match_model_candidate([chosen_label], [(label, True)]) is not None:
+            if label and (
+                match_model_candidate([chosen_short], [(label, True)]) is not None
+                or (
+                    chosen_full != chosen_short
+                    and match_model_candidate([label], [(chosen_full, True)]) is not None
+                )
+            ):
                 return
             if time.monotonic() >= deadline:
                 break
             await asyncio.sleep(verify_poll_s)
         raise GemdelegateError(
             "GATE_MISMATCH",
-            f"model selection verification failed: expected {chosen_label!r}, picker shows {label!r}",
+            f"model selection verification failed: expected {chosen_full!r}, picker shows {label!r}",
             "pass a valid --model/--web-model or omit to use Gemini's default",
         )
 
