@@ -80,6 +80,8 @@ _DEFAULTS = SelectorSet(
         "text=Calling tool",
     ),
     approval_card=(
+        "remy-confirmation-card-v2",
+        "gem-banner.remy-confirmation-card-v2",
         '[data-test-id="mcp-approval-card"]',
         '[role="dialog"]:has-text("Allow")',
         ".mcp-confirmation-card",

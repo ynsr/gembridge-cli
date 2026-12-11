@@ -34,6 +34,7 @@ _TOOL_LABEL_RE = re.compile(r"(?im)^\s*tool\s*:\s*([A-Za-z0-9_.:/-]+)")
 _VERB_TOOL_RE = re.compile(
     r"(?i)\b(?:to|wants\s+to)\s+(?:run|use|call|execute)\s+(?:tool\s+)?[`'\"]?([A-Za-z0-9_.:/-]+)[`'\"]?"
 )
+_LET_USE_TOOL_RE = re.compile(r"(?i)\blet\s+gemini\s+use\s+([^?\n]+?)(?:\?|$)")
 _MCP_TOOL_RE = re.compile(r"\b([A-Za-z0-9_-]+__[A-Za-z0-9_-]+)\b")
 
 _ALLOW_WORD_RE = re.compile(r"\ballow\b", re.IGNORECASE)
@@ -99,9 +100,9 @@ def parse_card_from_text_and_buttons(
                 break
 
     tool_name = ""
-    tool_match = _earliest_match(card_text, (_TOOL_LABEL_RE, _VERB_TOOL_RE, _MCP_TOOL_RE))
+    tool_match = _earliest_match(card_text, (_TOOL_LABEL_RE, _VERB_TOOL_RE, _LET_USE_TOOL_RE, _MCP_TOOL_RE))
     if tool_match is not None:
-        tool_name = tool_match.group(1).strip().rstrip("?.!,;:")
+        tool_name = _normalize_space(tool_match.group(1)).rstrip("?.!,;:")
 
     return CardInfo(app_name=app_name, tool_name=tool_name, buttons=buttons)
 
@@ -216,11 +217,54 @@ class ApprovalTracker:
         return path
 
 
+async def _is_button_disabled(btn: Any) -> bool:
+    with contextlib.suppress(Exception):
+        if hasattr(btn, "is_disabled") and callable(btn.is_disabled):
+            if await btn.is_disabled():
+                return True
+    with contextlib.suppress(Exception):
+        if hasattr(btn, "get_attribute") and callable(btn.get_attribute):
+            if await btn.get_attribute("disabled") is not None:
+                return True
+            aria = await btn.get_attribute("aria-disabled")
+            if isinstance(aria, str) and aria.strip().lower() == "true":
+                return True
+    return False
+
+
+async def _is_card_resolved_disabled(card_loc: Any) -> bool:
+    """Return True if a visible approval card has visible buttons and all of them are disabled."""
+    visible_buttons = 0
+    disabled_buttons = 0
+    with contextlib.suppress(Exception):
+        btns = card_loc.locator("button")
+        count = await btns.count()
+        for idx in range(count):
+            btn = btns.nth(idx)
+            visible = True
+            with contextlib.suppress(Exception):
+                visible = bool(await btn.is_visible())
+            if not visible:
+                continue
+            visible_buttons += 1
+            if await _is_button_disabled(btn):
+                disabled_buttons += 1
+    return visible_buttons > 0 and disabled_buttons == visible_buttons
+
+
 async def _find_visible_card(page: Any, selectors: tuple[str, ...]) -> Any | None:
     for sel in selectors:
         with contextlib.suppress(Exception):
-            loc = page.locator(sel).first
-            if await loc.is_visible():
+            group = page.locator(sel)
+            if hasattr(group, "count") and callable(group.count) and hasattr(group, "nth"):
+                count = await group.count()
+                for idx in range(count):
+                    loc = group.nth(idx)
+                    if await loc.is_visible() and not await _is_card_resolved_disabled(loc):
+                        return loc
+                continue
+            loc = group.first
+            if await loc.is_visible() and not await _is_card_resolved_disabled(loc):
                 return loc
     return None
 
