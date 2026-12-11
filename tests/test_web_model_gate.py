@@ -364,3 +364,126 @@ def test_select_model_multiline_options_and_fallback_neon_to_hydrogen():
     page3 = _FakePage(state3, [opt_hydro3])
     asyncio.run(be._select_model(page3, "Neon, Hydrogen", verify_timeout_s=0.1, verify_poll_s=0.005))
     assert opt_hydro3.clicked is True
+
+
+def test_select_model_dismisses_upgrade_dialog_and_falls_back():
+    be = PlaywrightBackend()
+
+    class _FakeDismissBtn:
+        def __init__(self, state: dict[str, Any]) -> None:
+            self._state = state
+            self.clicked = False
+
+        async def is_visible(self) -> bool:
+            return bool(self._state["dialog_visible"])
+
+        async def click(self) -> None:
+            self.clicked = True
+            self._state["dialog_visible"] = False
+
+    class _FakeDialog:
+        def __init__(self, state: dict[str, Any]) -> None:
+            self._state = state
+            self.not_now = _FakeDismissBtn(state)
+
+        async def is_visible(self) -> bool:
+            return bool(self._state["dialog_visible"])
+
+        async def inner_text(self) -> str:
+            return "Unlock 4 Neon\n$19.99/month\nUpgrade\nNot now"
+
+        def locator(self, sel: str) -> Any:
+            if "Not now" in sel:
+                return _FakeList([self.not_now])
+            return _FakeList([])
+
+    class _FakeList:
+        def __init__(self, items: list[Any]) -> None:
+            self._items = items
+
+        async def count(self) -> int:
+            return len(self._items)
+
+        def nth(self, idx: int) -> Any:
+            return self._items[idx]
+
+    class _FakeBtn:
+        def __init__(self, state: dict[str, Any]) -> None:
+            self._state = state
+
+        async def click(self) -> None:
+            return None
+
+        async def inner_text(self) -> str:
+            return str(self._state["picker_label"])
+
+        async def get_attribute(self, name: str) -> str | None:
+            return f"Open mode picker, currently {self._state['picker_label']}" if name == "aria-label" else None
+
+    class _FakeOption:
+        def __init__(self, text: str, state: dict[str, Any], *, triggers_upgrade: bool = False) -> None:
+            self._text = text
+            self._state = state
+            self._triggers_upgrade = triggers_upgrade
+            self.clicked = False
+
+        async def is_visible(self) -> bool:
+            return True
+
+        async def inner_text(self) -> str:
+            return self._text
+
+        async def get_attribute(self, name: str) -> str | None:
+            return None
+
+        async def click(self) -> None:
+            self.clicked = True
+            if self._triggers_upgrade:
+                self._state["dialog_visible"] = True
+            else:
+                self._state["picker_label"] = "Hydrogen"
+
+    class _FakePage:
+        def __init__(self, state: dict[str, Any], opts: list[_FakeOption]) -> None:
+            self.state = state
+            self.btn = _FakeBtn(state)
+            self.opts = opts
+            self.dialog = _FakeDialog(state)
+
+        def locator(self, sel: str) -> _FakeList:
+            if sel == be.selectors.model_option[0]:
+                return _FakeList(self.opts)
+            if sel == "mat-dialog-container":
+                return _FakeList([self.dialog])
+            return _FakeList([])
+
+    async def _first_vis(page: Any, selectors: tuple[str, ...], timeout_ms: int = 3000) -> Any:
+        if selectors == be.selectors.model_picker_button:
+            return page.btn
+        return page.opts[0] if page.opts else None
+
+    be._first_visible = _first_vis  # type: ignore[method-assign]
+
+    # With "Neon, Hydrogen": Neon opens upgrade dialog -> dismissed -> falls back to Hydrogen
+    state1: dict[str, Any] = {"picker_label": "Hydrogen", "dialog_visible": False}
+    opt_hydro1 = _FakeOption("Everyday help\n4 Hydrogen", state1)
+    opt_neon1 = _FakeOption("Deeper analysis\n4 Neon", state1, triggers_upgrade=True)
+    page1 = _FakePage(state1, [opt_hydro1, opt_neon1])
+    asyncio.run(be._select_model(page1, "Neon, Hydrogen", verify_timeout_s=0.1, verify_poll_s=0.005))
+    assert opt_neon1.clicked is True
+    assert page1.dialog.not_now.clicked is True
+    assert state1["dialog_visible"] is False
+    assert opt_hydro1.clicked is True
+
+    # With "Neon" only: upgrade dialog dismissed -> no fallback -> fails closed with exit 13
+    state2: dict[str, Any] = {"picker_label": "Hydrogen", "dialog_visible": False}
+    opt_hydro2 = _FakeOption("Everyday help\n4 Hydrogen", state2)
+    opt_neon2 = _FakeOption("Deeper analysis\n4 Neon", state2, triggers_upgrade=True)
+    page2 = _FakePage(state2, [opt_hydro2, opt_neon2])
+    with pytest.raises(GemdelegateError) as exc_info:
+        asyncio.run(be._select_model(page2, "Neon", verify_timeout_s=0.1, verify_poll_s=0.005))
+    assert opt_neon2.clicked is True
+    assert page2.dialog.not_now.clicked is True
+    assert opt_hydro2.clicked is False
+    assert exc_info.value.code == "GATE_MISMATCH"
+    assert exc_info.value.exit_code == EXIT_GATE_MISMATCH == 13

@@ -319,81 +319,135 @@ class PlaywrightBackend(GeminiBackend):
                 return False
         return True
 
+    async def _dismiss_upgrade_dialog(self, page: Any) -> bool:
+        """Detect and dismiss a Gemini model-upgrade/upsell modal if visible; return True when dismissed."""
+        dialog_selectors = ("mat-dialog-container", '[role="dialog"]')
+        dismiss_selectors = (
+            'button:has-text("Not now")',
+            'button:has-text("Close")',
+            'button:has-text("Dismiss")',
+            'button[aria-label*="Close"]',
+        )
+        for sel in dialog_selectors:
+            with contextlib.suppress(Exception):
+                dialogs = page.locator(sel)
+                for i in range(await dialogs.count()):
+                    dlg = dialogs.nth(i)
+                    if hasattr(dlg, "is_visible") and not await dlg.is_visible():
+                        continue
+                    text = ""
+                    with contextlib.suppress(Exception):
+                        text = str(await dlg.inner_text()).lower()
+                    if "upgrade" not in text and "unlock" not in text:
+                        continue
+                    clicked = False
+                    for btn_sel in dismiss_selectors:
+                        with contextlib.suppress(Exception):
+                            btns = dlg.locator(btn_sel)
+                            for j in range(await btns.count()):
+                                btn = btns.nth(j)
+                                if hasattr(btn, "is_visible") and not await btn.is_visible():
+                                    continue
+                                await btn.click()
+                                clicked = True
+                                break
+                        if clicked:
+                            break
+                    if not clicked and hasattr(page, "keyboard"):
+                        with contextlib.suppress(Exception):
+                            await page.keyboard.press("Escape")
+                    return True
+        return False
+
     async def _select_model(
         self, page: Any, model: str, *, verify_timeout_s: float = 2.0, verify_poll_s: float = 0.05
     ) -> None:
         candidates = parse_model_candidates(model)
         if not candidates:
             return
-        btn = await self._first_visible(page, self.selectors.model_picker_button, timeout_ms=5000)
-        if btn is None:
-            raise GemdelegateError(
-                "GATE_MISMATCH", "could not locate Gemini model picker", "check selectors config"
-            )
-        await btn.click()
-        await self._first_visible(page, self.selectors.model_option, timeout_ms=3000)
-        collected: list[tuple[Any, str, str, bool]] = []
-        available: list[tuple[str, bool]] = []
-        for sel in self.selectors.model_option:
-            items = page.locator(sel)
-            for i in range(await items.count()):
-                item = items.nth(i)
-                if hasattr(item, "is_visible"):
+        excluded_labels: set[str] = set()
+        for _ in range(len(candidates)):
+            btn = await self._first_visible(page, self.selectors.model_picker_button, timeout_ms=5000)
+            if btn is None:
+                raise GemdelegateError(
+                    "GATE_MISMATCH", "could not locate Gemini model picker", "check selectors config"
+                )
+            await btn.click()
+            await self._first_visible(page, self.selectors.model_option, timeout_ms=3000)
+            collected: list[tuple[Any, str, str, bool]] = []
+            available: list[tuple[str, bool]] = []
+            for sel in self.selectors.model_option:
+                items = page.locator(sel)
+                for i in range(await items.count()):
+                    item = items.nth(i)
+                    if hasattr(item, "is_visible"):
+                        with contextlib.suppress(Exception):
+                            if not await item.is_visible():
+                                continue
+                    inner_text = ""
                     with contextlib.suppress(Exception):
-                        if not await item.is_visible():
-                            continue
+                        inner_text = await item.inner_text()
+                    aria_label = ""
+                    if hasattr(item, "get_attribute"):
+                        with contextlib.suppress(Exception):
+                            aria_label = await item.get_attribute("aria-label") or ""
+                    full_label = " ".join(inner_text.split()) or " ".join(aria_label.split())
+                    short_label = extract_picker_model_label(inner_text, aria_label)
+                    if not full_label or full_label in excluded_labels:
+                        continue
+                    enabled = await self._is_option_enabled(item)
+                    collected.append((item, short_label, full_label, enabled))
+                    available.append((full_label, enabled))
+            matched_idx = match_model_candidate(candidates, available)
+            if matched_idx is None:
+                raise GemdelegateError(
+                    "GATE_MISMATCH",
+                    f"no selectable model matched {candidates!r} (available: {available})",
+                    "pass a valid --model/--web-model or omit to use Gemini's default",
+                )
+            chosen_item, chosen_short, chosen_full, _ = collected[matched_idx]
+            await chosen_item.click()
+            deadline, label = time.monotonic() + max(verify_timeout_s, 0.0), ""
+            upgraded_gated = False
+            while True:
+                if await self._dismiss_upgrade_dialog(page):
+                    excluded_labels.add(chosen_full)
+                    upgraded_gated = True
+                    break
+                rem_ms = max(50, min(500, int((deadline - time.monotonic()) * 1000)))
+                verified = await self._first_visible(
+                    page, self.selectors.model_picker_button, timeout_ms=rem_ms
+                )
                 inner_text = ""
-                with contextlib.suppress(Exception):
-                    inner_text = await item.inner_text()
                 aria_label = ""
-                if hasattr(item, "get_attribute"):
+                if verified is not None:
                     with contextlib.suppress(Exception):
-                        aria_label = await item.get_attribute("aria-label") or ""
-                full_label = " ".join(inner_text.split()) or " ".join(aria_label.split())
-                short_label = extract_picker_model_label(inner_text, aria_label)
-                if not full_label:
-                    continue
-                enabled = await self._is_option_enabled(item)
-                collected.append((item, short_label, full_label, enabled))
-                available.append((full_label, enabled))
-        matched_idx = match_model_candidate(candidates, available)
-        if matched_idx is None:
+                        inner_text = await verified.inner_text()
+                    if hasattr(verified, "get_attribute"):
+                        with contextlib.suppress(Exception):
+                            aria_label = await verified.get_attribute("aria-label") or ""
+                label = extract_picker_model_label(inner_text, aria_label)
+                if label and (
+                    match_model_candidate([chosen_short], [(label, True)]) is not None
+                    or (
+                        chosen_full != chosen_short
+                        and match_model_candidate([label], [(chosen_full, True)]) is not None
+                    )
+                ):
+                    return
+                if time.monotonic() >= deadline:
+                    break
+                await asyncio.sleep(verify_poll_s)
+            if upgraded_gated:
+                continue
             raise GemdelegateError(
                 "GATE_MISMATCH",
-                f"no selectable model matched {candidates!r} (available: {available})",
+                f"model selection verification failed: expected {chosen_full!r}, picker shows {label!r}",
                 "pass a valid --model/--web-model or omit to use Gemini's default",
             )
-        chosen_item, chosen_short, chosen_full, _ = collected[matched_idx]
-        await chosen_item.click()
-        deadline, label = time.monotonic() + max(verify_timeout_s, 0.0), ""
-        while True:
-            rem_ms = max(50, min(500, int((deadline - time.monotonic()) * 1000)))
-            verified = await self._first_visible(
-                page, self.selectors.model_picker_button, timeout_ms=rem_ms
-            )
-            inner_text = ""
-            aria_label = ""
-            if verified is not None:
-                with contextlib.suppress(Exception):
-                    inner_text = await verified.inner_text()
-                if hasattr(verified, "get_attribute"):
-                    with contextlib.suppress(Exception):
-                        aria_label = await verified.get_attribute("aria-label") or ""
-            label = extract_picker_model_label(inner_text, aria_label)
-            if label and (
-                match_model_candidate([chosen_short], [(label, True)]) is not None
-                or (
-                    chosen_full != chosen_short
-                    and match_model_candidate([label], [(chosen_full, True)]) is not None
-                )
-            ):
-                return
-            if time.monotonic() >= deadline:
-                break
-            await asyncio.sleep(verify_poll_s)
         raise GemdelegateError(
             "GATE_MISMATCH",
-            f"model selection verification failed: expected {chosen_full!r}, picker shows {label!r}",
+            f"all matched models were upgrade-gated for {candidates!r} (excluded: {sorted(excluded_labels)})",
             "pass a valid --model/--web-model or omit to use Gemini's default",
         )
 
