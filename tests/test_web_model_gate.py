@@ -258,7 +258,7 @@ def test_select_model_rejects_lower_priority_candidate_still_shown():
     opt_pro_think = _FakeOption("Pro Thinking")
     page2 = _FakePage("Pro", [opt_pro_dis, opt_pro_think])
     with pytest.raises(GemdelegateError) as exc2:
-        asyncio.run(be._select_model(page2, "Pro, Pro Thinking", verify_timeout_s=0.03, verify_poll_s=0.005))
+        asyncio.run(be._select_model(page2, "Pro Thinking", verify_timeout_s=0.03, verify_poll_s=0.005))
     assert opt_pro_think.clicked is True
     assert exc2.value.code == "GATE_MISMATCH"
     assert exc2.value.exit_code == EXIT_GATE_MISMATCH == 13
@@ -490,3 +490,110 @@ def test_select_model_dismisses_upgrade_dialog_and_falls_back():
     assert opt_hydro2.clicked is False
     assert exc_info.value.code == "GATE_MISMATCH"
     assert exc_info.value.exit_code == EXIT_GATE_MISMATCH == 13
+
+
+def test_select_model_skips_dom_interaction_when_already_selected():
+    be = PlaywrightBackend(pace_after_click_s=2.0)
+    sleep_calls: list[float] = []
+
+    class _FakeBtn:
+        def __init__(self, state: dict[str, Any]) -> None:
+            self._state = state
+            self.clicked = False
+
+        async def click(self) -> None:
+            self.clicked = True
+
+        async def inner_text(self) -> str:
+            return str(self._state["picker_label"])
+
+        async def get_attribute(self, name: str) -> str | None:
+            return f"Open mode picker, currently {self._state['picker_label']}" if name == "aria-label" else None
+
+    class _FakeOption:
+        def __init__(self, text: str, picker_after: str, state: dict[str, Any]) -> None:
+            self._text = text
+            self._picker_after = picker_after
+            self._state = state
+            self.clicked = False
+
+        async def is_visible(self) -> bool:
+            return True
+
+        async def inner_text(self) -> str:
+            return self._text
+
+        async def get_attribute(self, name: str) -> str | None:
+            return None
+
+        async def click(self) -> None:
+            self.clicked = True
+            self._state["picker_label"] = self._picker_after
+
+    class _FakeList:
+        def __init__(self, items: list[_FakeOption]) -> None:
+            self._items = items
+
+        async def count(self) -> int:
+            return len(self._items)
+
+        def nth(self, idx: int) -> _FakeOption:
+            return self._items[idx]
+
+    class _FakePage:
+        def __init__(self, state: dict[str, Any], opts: list[_FakeOption]) -> None:
+            self.state = state
+            self.btn = _FakeBtn(state)
+            self.opts = opts
+            self.locator_calls: list[str] = []
+
+        def locator(self, sel: str) -> _FakeList:
+            self.locator_calls.append(sel)
+            if sel == be.selectors.model_option[0]:
+                return _FakeList(self.opts)
+            return _FakeList([])
+
+    async def _first_vis(page: Any, selectors: tuple[str, ...], timeout_ms: int = 3000) -> Any:
+        if selectors == be.selectors.model_picker_button:
+            return page.btn
+        return page.opts[0] if page.opts else None
+
+    async def _fake_pace() -> None:
+        sleep_calls.append(be.pace_after_click_s)
+
+    be._first_visible = _first_vis  # type: ignore[method-assign]
+    be._pace_after_action = _fake_pace  # type: ignore[method-assign]
+
+    # Case 1a: exact pre-selected single model ("Hydrogen" == "Hydrogen") -> zero DOM clicks/queries/pacing
+    state1a: dict[str, Any] = {"picker_label": "Hydrogen"}
+    page1a = _FakePage(state1a, [_FakeOption("Everyday help\n4 Hydrogen", "Hydrogen", state1a)])
+    asyncio.run(be._select_model(page1a, "Hydrogen", verify_timeout_s=0.1, verify_poll_s=0.005))
+    assert page1a.btn.clicked is False
+    assert page1a.locator_calls == []
+    assert sleep_calls == []
+
+    # Case 1b: versioned pre-selected label ("4 Hydrogen" matches "Hydrogen") -> zero DOM clicks/queries/pacing
+    state1b: dict[str, Any] = {"picker_label": "4 Hydrogen"}
+    page1b = _FakePage(state1b, [_FakeOption("Everyday help\n4 Hydrogen", "4 Hydrogen", state1b)])
+    asyncio.run(be._select_model(page1b, "Hydrogen", verify_timeout_s=0.1, verify_poll_s=0.005))
+    assert page1b.btn.clicked is False
+    assert page1b.locator_calls == []
+    assert sleep_calls == []
+
+    # Case 2: fallback list where highest-priority candidate is already pre-selected ("4 Neon") -> skipped
+    state2: dict[str, Any] = {"picker_label": "4 Neon"}
+    page2 = _FakePage(state2, [_FakeOption("Deeper analysis\n4 Neon", "4 Neon", state2)])
+    asyncio.run(be._select_model(page2, "Neon, Hydrogen", verify_timeout_s=0.1, verify_poll_s=0.005))
+    assert page2.btn.clicked is False
+    assert page2.locator_calls == []
+    assert sleep_calls == []
+
+    # Case 3: fallback list where lower-priority candidate is pre-selected ("Hydrogen") -> still tries "Neon"
+    state3: dict[str, Any] = {"picker_label": "Hydrogen"}
+    opt_neon3 = _FakeOption("Deeper analysis\n4 Neon", "Neon", state3)
+    opt_hydro3 = _FakeOption("Everyday help\n4 Hydrogen", "Hydrogen", state3)
+    page3 = _FakePage(state3, [opt_hydro3, opt_neon3])
+    asyncio.run(be._select_model(page3, "Neon, Hydrogen", verify_timeout_s=0.1, verify_poll_s=0.005))
+    assert page3.btn.clicked is True
+    assert opt_neon3.clicked is True
+    assert opt_hydro3.clicked is False

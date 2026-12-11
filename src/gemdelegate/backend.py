@@ -461,19 +461,38 @@ class PlaywrightBackend(GeminiBackend):
                 )
         return False
 
+    async def _read_picker_label(self, btn: Any) -> str:
+        inner_text = ""
+        aria_label = ""
+        with contextlib.suppress(Exception):
+            inner_text = await btn.inner_text()
+        if hasattr(btn, "get_attribute"):
+            with contextlib.suppress(Exception):
+                aria_label = await btn.get_attribute("aria-label") or ""
+        return extract_picker_model_label(inner_text, aria_label)
+
     async def _select_model(
         self, page: Any, model: str, *, verify_timeout_s: float = 2.0, verify_poll_s: float = 0.05
     ) -> None:
         candidates = parse_model_candidates(model)
         if not candidates:
             return
+        btn = await self._first_visible(page, self.selectors.model_picker_button, timeout_ms=5000)
+        if btn is None:
+            raise GemdelegateError(
+                "GATE_MISMATCH", "could not locate Gemini model picker", "check selectors config"
+            )
+        current_label = await self._read_picker_label(btn)
+        if current_label and match_model_candidate([candidates[0]], [(current_label, True)]) is not None:
+            return
         excluded_labels: set[str] = set()
-        for _ in range(len(candidates)):
-            btn = await self._first_visible(page, self.selectors.model_picker_button, timeout_ms=5000)
-            if btn is None:
-                raise GemdelegateError(
-                    "GATE_MISMATCH", "could not locate Gemini model picker", "check selectors config"
-                )
+        for attempt in range(len(candidates)):
+            if attempt > 0:
+                btn = await self._first_visible(page, self.selectors.model_picker_button, timeout_ms=5000)
+                if btn is None:
+                    raise GemdelegateError(
+                        "GATE_MISMATCH", "could not locate Gemini model picker", "check selectors config"
+                    )
             await self._click_and_pace(btn)
             await self._first_visible(page, self.selectors.model_option, timeout_ms=3000)
             collected: list[tuple[Any, str, str, bool]] = []
@@ -520,15 +539,7 @@ class PlaywrightBackend(GeminiBackend):
                 verified = await self._first_visible(
                     page, self.selectors.model_picker_button, timeout_ms=rem_ms
                 )
-                inner_text = ""
-                aria_label = ""
-                if verified is not None:
-                    with contextlib.suppress(Exception):
-                        inner_text = await verified.inner_text()
-                    if hasattr(verified, "get_attribute"):
-                        with contextlib.suppress(Exception):
-                            aria_label = await verified.get_attribute("aria-label") or ""
-                label = extract_picker_model_label(inner_text, aria_label)
+                label = await self._read_picker_label(verified) if verified is not None else ""
                 if label and (
                     match_model_candidate([chosen_short], [(label, True)]) is not None
                     or (
