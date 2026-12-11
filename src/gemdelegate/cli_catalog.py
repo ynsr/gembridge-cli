@@ -54,7 +54,7 @@ def register_cli_help_catalog() -> None:
                 key_flags=(
                     "--file/-f/--prompt-file, --repo/--repo-path, --profile/-p,"
                     " --model/-m, --headed/--headless, --allow-dom-fallback, --approval-mode,"
-                    " --stream, --output/-o, --json"
+                    " --stream, --dump-dom, --output/-o, --json"
                 ),
                 constraints=(
                     "MCP pull mode by default; --allow-dom-fallback only on MCP hub errors."
@@ -78,6 +78,17 @@ def register_cli_help_catalog() -> None:
                 safety=("read-only",),
                 key_flags="--profile/-p, --output/-o, --json",
                 examples=("gemdelegate status --json",),
+            ),
+            "inspect-dom": HelpMeta(
+                summary="Calibrate selectors: report matches + semantic candidates (0 prompts, headed).",
+                panel="Management",
+                safety=("read-only",),
+                key_flags="--profile/-p, --dump-dom, --write-config, --json",
+                constraints=(
+                    "Headed CDP only; verifies page state and identity before reading DOM."
+                    " --write-config merges [selectors] into config.toml only when passed."
+                ),
+                examples=("gmd inspect-dom --profile work --json", "gmd inspect-dom -p work --write-config"),
             ),
             "doctor": HelpMeta(
                 summary="Run health checks (prints status: ok|missing).",

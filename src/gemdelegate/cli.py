@@ -30,7 +30,9 @@ from .cli_profile import (
 )
 from .config import ApprovalMode, Config, load_config
 from .doctor import run_doctor
+from .dom_inspect import render_text
 from .errors import EXIT_ERROR, GemdelegateError
+from .inspect_runner import execute_inspect
 from .login import run_login
 from .mcp_stdio import run_stdio_server
 from .output import (
@@ -152,6 +154,10 @@ def ask_cmd(
         typer.Option("--approval-mode", help="MCP approval card policy (always_allow|allow_once|manual)"),
     ] = None,
     stream: Annotated[bool, typer.Option("--stream", help="Stream response deltas")] = False,
+    dump_dom: Annotated[
+        Path | None,
+        typer.Option("--dump-dom", help="On UI_SELECTOR_FAILED, write sanitized DOM HTML to this directory"),
+    ] = None,
     output: OutputOpt = None,
     as_json: JsonFlag = False,
     no_color: NoColor = False,
@@ -188,6 +194,7 @@ def ask_cmd(
         headed=headed,
         allow_dom_fallback=allow_dom_fallback,
         approval_mode=cast(ApprovalMode, approval_mode.value) if approval_mode is not None else None,
+        dump_dom=dump_dom,
         on_start=_on_start if stream else None,
         on_delta=_on_delta if stream else None,
     )
@@ -277,6 +284,36 @@ def status_cmd(
         print(json.dumps(res._asdict(), indent=2))
     else:
         emit_records([res._asdict()], fmt, no_color=is_no_color())
+
+
+@app.command("inspect-dom")
+def inspect_dom_cmd(
+    profile: Annotated[
+        str | None, typer.Option("--profile", "-p", help="Profile name", autocompletion=complete_profiles)
+    ] = None,
+    proxy: Annotated[str | None, typer.Option("--proxy", help="Proxy URL override")] = None,
+    timezone: Annotated[str | None, typer.Option("--timezone", help="Expected IANA timezone")] = None,
+    refresh_timezone: Annotated[bool, typer.Option("--refresh-timezone", help="Bypass GeoIP timezone cache")] = False,
+    dump_dom: Annotated[
+        Path | None, typer.Option("--dump-dom", help="Write sanitized DOM HTML to this directory")
+    ] = None,
+    write_config: Annotated[
+        bool, typer.Option("--write-config", help="Merge proposed [selectors] into config.toml (atomic)")
+    ] = False,
+    as_json: JsonFlag = False,
+    no_color: NoColor = False,
+) -> None:
+    """Read-only selector calibration: report matches and semantic candidates (0 prompts, headed)."""
+    report = execute_inspect(
+        load_config(),
+        profile_name=profile,
+        cli_proxy=proxy,
+        cli_timezone=timezone,
+        refresh_timezone=refresh_timezone,
+        dump_dom=dump_dom,
+        write_config=write_config,
+    )
+    print(json.dumps(report.to_dict(), indent=2) if as_json else render_text(report))
 
 
 @app.command("doctor")

@@ -97,6 +97,7 @@ def execute_ask(
     headed: bool | None = None,
     allow_dom_fallback: bool = False,
     approval_mode: ApprovalMode | None = None,
+    dump_dom: Path | None = None,
     cwd: Path | None = None,
     stdin: TextIO | None = None,
     backend: GeminiBackend | None = None,
@@ -224,6 +225,7 @@ def execute_ask(
                     task_id=task.task_id if task is not None else None,
                     on_delta=delta_cb,
                     on_poll=on_poll_cb,
+                    **({"dump_dom_dir": dump_dom} if dump_dom is not None else {}),
                 )
             )
         except GemdelegateError as exc:

@@ -112,6 +112,17 @@ The M7 live protocol validates end-to-end behavior against real `gemini.google.c
    ```
    Confirm `proxy`, `timezone`, `auth`, and `gembridge_hub` all report `ok: true`; `gmd doctor --json` surfaces the pinned `expected_country` in the `timezone` check detail (`country=<CC>`) and fails with `COUNTRY_MISMATCH` on drift.
 
+### Selector Calibration (when Gemini UI changes)
+
+If `gmd ask` fails with `UI_SELECTOR_FAILED`, calibrate without sending any prompt:
+
+```bash
+gmd inspect-dom --profile <dev-profile> --dump-dom ~/gmd-dumps   # read-only, headed, 0 prompts
+gmd inspect-dom --profile <dev-profile> --write-config           # merge proposed [selectors] into config.toml
+```
+
+Review the per-field report (`task_mode_button`, `composer`, `send_button`, `model_picker_button`, `account_identity`) before using `--write-config`. Dumps are sanitized (emails, tokens, `jslog`, `_ngcontent-*`, chat titles removed) but still review before sharing. Use `gmd ask --dump-dom <dir>` to capture the DOM automatically on selector failure.
+
 ### Test Cases
 
 #### T3 — Approval Cards (`always_allow`, `manual`, fail-closed)

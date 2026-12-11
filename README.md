@@ -28,11 +28,12 @@ gmd status --json                              # inspect proxy, timezone, auth, 
 
 ## Commands
 
-- `ask` — Enqueue a prompt and wake `@Gembridge` (or use `--allow-dom-fallback` on MCP hub failure). Flags: `--file`/`-f`/`--prompt-file`, `--repo`/`--repo-path`, `--profile`/`-p`, `--model`/`-m`, `--headed`/`--headless`, `--allow-dom-fallback`, `--approval-mode` (`always_allow|allow_once|manual`), `--stream`, `--output`/`-o`, `--json`.
+- `ask` — Enqueue a prompt and wake `@Gembridge` (or use `--allow-dom-fallback` on MCP hub failure). Flags: `--file`/`-f`/`--prompt-file`, `--repo`/`--repo-path`, `--profile`/`-p`, `--model`/`-m`, `--headed`/`--headless`, `--allow-dom-fallback`, `--approval-mode` (`always_allow|allow_once|manual`), `--stream`, `--dump-dom <dir>` (on `UI_SELECTOR_FAILED`, write sanitized DOM HTML, files `0600`, dir `0700`), `--output`/`-o`, `--json`.
 - `mcp-stdio` — Run the stdlib-only JSON-RPC 2.0 stdio MCP server (`get_pending_task`, `report_task_done`) for `GemBridge` Local MCP Hub.
 - `browser` — Inspect and stop long-lived profile browser processes (`status`, `stop`).
 - `login` — Open a standalone headed browser (no CDP flags) to sign in and record the profile identity marker (`--profile`/`-p`, `--expected-email`, `--proxy`, `--timezone`, `--timeout`).
 - `status` — Inspect proxy, timezone, auth, and slot status (`--profile`/`-p`, `--output`/`-o`, `--json`).
+- `inspect-dom` — Read-only selector calibration (headed CDP, 0 prompts): reports configured selectors, matches, ranked semantic candidates, and a proposed `[selectors]` snippet (`--profile`/`-p`, `--json`, `--dump-dom <dir>`, `--write-config` merges into `config.toml` atomically; comments in `config.toml` are not preserved).
 - `doctor` — Run environment, GeoIP/country, auth, and `gembridge_hub` health checks (`status: ok|missing`).
 - `schema` — Emit JSON Schema for config and result types.
 - `profile` — Manage profiles (`add`, `list`, `show`, `use`, `rotate`, `resume`, `remove`).

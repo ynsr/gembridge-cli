@@ -21,6 +21,7 @@ from .browser_cdp import ensure_cdp_browser, launch_standalone_login, resolve_br
 from .browser_cdp import patch_webrtc_preferences as patch_webrtc_preferences
 from .config import SelectorsConfig
 from .dom_extract import ensure_task_mode, read_new_response, snapshot_responses
+from .dom_inspect import IDENTITY_SELECTORS, dump_page_dom
 from .errors import GemdelegateError
 from .safety import read_identity_marker, verify_account_identity
 from .selectors import SelectorSet, build_selectors
@@ -63,6 +64,7 @@ class GeminiBackend(ABC):
         webrtc_js_patch: bool = False, keep_alive: bool = True,
         approval_tracker: ApprovalTracker | None = None, profile_name: str = "", task_id: str | None = None,
         on_delta: Callable[[str], None] | None = None, on_poll: Callable[[], AskResponse | None] | None = None,
+        dump_dom_dir: Path | None = None,
     ) -> AskResponse: ...
 
     @abstractmethod
@@ -110,6 +112,7 @@ class FakeBackend(GeminiBackend):
         webrtc_js_patch: bool = False, keep_alive: bool = True,
         approval_tracker: ApprovalTracker | None = None, profile_name: str = "", task_id: str | None = None,
         on_delta: Callable[[str], None] | None = None, on_poll: Callable[[], AskResponse | None] | None = None,
+        dump_dom_dir: Path | None = None,
     ) -> AskResponse:
         self.calls.append({
             "prompt": prompt, "model": model, "proxy_url": proxy_url, "timezone": timezone,
@@ -265,12 +268,7 @@ class PlaywrightBackend(GeminiBackend):
     async def _extract_account_emails(self, page: Any) -> list[str]:
         """Extract signed-in Google account email(s) using language-independent DOM signals."""
         found: set[str] = set()
-        selectors = (
-            'a[href*="accounts.google.com"]',
-            'button[aria-label*="@"]',
-            "[data-email]",
-        )
-        for sel in selectors:
+        for sel in IDENTITY_SELECTORS:
             with contextlib.suppress(Exception):
                 loc = page.locator(sel)
                 count = await loc.count()
@@ -343,6 +341,7 @@ class PlaywrightBackend(GeminiBackend):
         webrtc_js_patch: bool = False, keep_alive: bool = True,
         approval_tracker: ApprovalTracker | None = None, profile_name: str = "", task_id: str | None = None,
         on_delta: Callable[[str], None] | None = None, on_poll: Callable[[], AskResponse | None] | None = None,
+        dump_dom_dir: Path | None = None,
     ) -> AskResponse:
         from playwright.async_api import async_playwright
 
@@ -440,6 +439,10 @@ class PlaywrightBackend(GeminiBackend):
                 raise GemdelegateError(
                     "RESPONSE_TIMEOUT", f"Gemini response timed out after {timeout_s}s", "increase --timeout"
                 )
+            except GemdelegateError as exc:
+                if exc.code == "UI_SELECTOR_FAILED" and dump_dom_dir is not None and page is not None:
+                    await dump_page_dom(page, dump_dom_dir)
+                raise
             finally:
                 if page is not None and resp_handler is not None and hasattr(page, "remove_listener"):
                     with contextlib.suppress(Exception):
