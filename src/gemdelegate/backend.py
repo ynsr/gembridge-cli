@@ -67,6 +67,7 @@ class GeminiBackend(ABC):
         on_delta: Callable[[str], None] | None = None, on_poll: Callable[[], AskResponse | None] | None = None,
         dump_dom_dir: Path | None = None,
         nudge_prompt: str | None = None, nudge_wait_s: float = 0.0,
+        is_continuation: bool = False,
     ) -> AskResponse: ...
 
     @abstractmethod
@@ -116,12 +117,13 @@ class FakeBackend(GeminiBackend):
         on_delta: Callable[[str], None] | None = None, on_poll: Callable[[], AskResponse | None] | None = None,
         dump_dom_dir: Path | None = None,
         nudge_prompt: str | None = None, nudge_wait_s: float = 0.0,
+        is_continuation: bool = False,
     ) -> AskResponse:
         self.calls.append({
-            "prompt": prompt, "model": model, "proxy_url": proxy_url, "timezone": timezone,
+            "prompt": prompt, "model": model, "chat_url": chat_url, "proxy_url": proxy_url, "timezone": timezone,
             "headed": headed, "webrtc_js_patch": webrtc_js_patch, "keep_alive": keep_alive,
             "approval_tracker": approval_tracker, "profile_name": profile_name, "task_id": task_id,
-            "nudge_prompt": nudge_prompt, "nudge_wait_s": nudge_wait_s,
+            "nudge_prompt": nudge_prompt, "nudge_wait_s": nudge_wait_s, "is_continuation": is_continuation,
         })
         if self.fail_before_stream is not None:
             raise self.fail_before_stream
@@ -347,6 +349,7 @@ class PlaywrightBackend(GeminiBackend):
         on_delta: Callable[[str], None] | None = None, on_poll: Callable[[], AskResponse | None] | None = None,
         dump_dom_dir: Path | None = None,
         nudge_prompt: str | None = None, nudge_wait_s: float = 0.0,
+        is_continuation: bool = False,
     ) -> AskResponse:
         from playwright.async_api import async_playwright
 
@@ -375,7 +378,14 @@ class PlaywrightBackend(GeminiBackend):
                     resp_handler = _on_response
                     page.on("response", _on_response)
 
-                await page.goto(chat_url or GEMINI_APP_URL, wait_until="domcontentloaded", timeout=30000)
+                target_url = chat_url or GEMINI_APP_URL
+                same_chat = bool(
+                    is_continuation
+                    and chat_url
+                    and str(getattr(page, "url", "")).rstrip("/") == chat_url.rstrip("/")
+                )
+                if not same_chat:
+                    await page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
                 await self._check_page_state(page, http_statuses)
                 await self._verify_page_identity(page, profile_dir, forbidden_emails_sha256)
 
@@ -387,7 +397,10 @@ class PlaywrightBackend(GeminiBackend):
                     )
 
                 await ensure_task_mode(
-                    page, self.selectors.task_mode_button, first_visible=self._first_visible, required=chat_url is None
+                    page,
+                    self.selectors.task_mode_button,
+                    first_visible=self._first_visible,
+                    required=chat_url is None and not is_continuation,
                 )
                 composer = await self._first_visible(page, self.selectors.composer, timeout_ms=5000) or composer
                 if model is not None:

@@ -24,6 +24,7 @@ from .pool import resolve_and_acquire_profile, resolve_profile_for_status
 from .prompt import prepare_prompt
 from .proxy import redact_proxy_url, resolve_proxy_url, verify_proxy_running
 from .safety import HALT_ERROR_CODES, halt_profile
+from .session import ChatSession, is_continuable_chat_url, load_session, save_session
 from .task_queue import (
     TaskRecord,
     TaskReport,
@@ -92,6 +93,7 @@ def execute_ask(
     profile_name: str | None = None,
     cli_model: str | None = None,
     chat_url: str | None = None,
+    continue_session: bool = False,
     cli_proxy: str | None = None,
     cli_timezone: str | None = None,
     refresh_timezone: bool = False,
@@ -110,6 +112,12 @@ def execute_ask(
     on_delta: Callable[[str], None] | None = None,
 ) -> AskResult:
     t0 = time.monotonic()
+    if continue_session and chat_url:
+        raise GemdelegateError(
+            "INVALID_INPUT",
+            "--continue and --chat-url are mutually exclusive",
+            "pass either --continue or --chat-url, not both",
+        )
     prepared = prepare_prompt(
         prompt_arg,
         prompt_file=prompt_file,
@@ -173,6 +181,23 @@ def execute_ask(
         on_poll_cb: Callable[[], AskResponse | None] | None = None
         nudge_prompt: str | None = None
         nudge_wait_s = 0.0
+        effective_chat_url = chat_url
+        is_continuation = False
+        include_mention = True
+
+        if continue_session:
+            saved = load_session(acquired.name, prepared.repo_path)
+            if saved is None:
+                raise GemdelegateError(
+                    "INVALID_INPUT",
+                    f"no saved chat session found for profile '{acquired.name}'",
+                    "run without --continue first to create a saved chat session",
+                )
+            effective_chat_url = saved.chat_url
+            is_continuation = True
+            expected_mention = cfg.mcp.app_mention.strip() or "@Gembridge"
+            if saved.mentioned_app and saved.mentioned_app.strip().lower() == expected_mention.lower():
+                include_mention = False
 
         if use_mcp:
             repo_p = Path(prepared.repo_path) if prepared.repo_path else None
@@ -188,7 +213,9 @@ def execute_ask(
                     f"warning: repo path {repo_p} is outside configured mcp.workspace_roots",
                     file=sys.stderr,
                 )
-            prompt_to_send = build_wakeup_prompt(task.task_id, cfg.mcp.app_mention)
+            prompt_to_send = build_wakeup_prompt(
+                task.task_id, cfg.mcp.app_mention, include_mention=include_mention
+            )
             if cfg.mcp.nudge_enabled and not no_nudge:
                 nudge_prompt = (
                     f"Please call {cfg.mcp.app_mention} gmd__report_task_done for task_id '{task.task_id}' "
@@ -202,7 +229,7 @@ def execute_ask(
                 rep = read_task_report(task.task_id)
                 if rep is not None:
                     reported = rep
-                    return AskResponse(response=rep.summary, model=model, chat_url=chat_url or "")
+                    return AskResponse(response=rep.summary, model=model, chat_url=effective_chat_url or "")
                 return None
 
             on_poll_cb = _poll_task
@@ -219,7 +246,7 @@ def execute_ask(
                     proxy_url=proxy_url,
                     timezone=tz_res.active_tz,
                     model=model,
-                    chat_url=chat_url,
+                    chat_url=effective_chat_url,
                     timeout_s=timeout_s if timeout_s is not None else float(cfg.limits.timeout_s),
                     poll_interval_ms=cfg.limits.poll_interval_ms,
                     settle_ms=cfg.limits.settle_ms,
@@ -238,6 +265,7 @@ def execute_ask(
                     on_poll=on_poll_cb,
                     nudge_prompt=nudge_prompt,
                     nudge_wait_s=nudge_wait_s,
+                    is_continuation=is_continuation,
                     **({"dump_dom_dir": dump_dom} if dump_dom is not None else {}),
                 )
             )
@@ -259,6 +287,18 @@ def execute_ask(
             raise
 
         elapsed_ms = int((time.monotonic() - t0) * 1000)
+        if is_continuable_chat_url(ans.chat_url):
+            save_session(
+                acquired.name,
+                prepared.repo_path,
+                ChatSession(
+                    chat_url=ans.chat_url,
+                    mentioned_app=(cfg.mcp.app_mention.strip() or "@Gembridge") if use_mcp else "",
+                    task_mode=use_mcp,
+                    model=ans.model or model,
+                    updated_at=_utc_iso(),
+                ),
+            )
         if task is not None:
             if reported is None:
                 reported = read_task_report(task.task_id)

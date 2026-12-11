@@ -236,14 +236,22 @@ def read_task_report(task_id: str) -> TaskReport | None:
     return rec.report
 
 
-def build_wakeup_prompt(task_id: str, app_mention: str = "@Gembridge") -> str:
+def build_wakeup_prompt(
+    task_id: str,
+    app_mention: str = "@Gembridge",
+    *,
+    include_mention: bool = True,
+) -> str:
     """Build the short wake-up prompt instructing Gemini to pull and report the task."""
-    mention = app_mention.strip() or "@Gembridge"
-    return (
-        f'{mention} Call gmd__get_pending_task with task_id="{task_id}" to fetch my task, '
+    body = (
+        f'Call gmd__get_pending_task with task_id="{task_id}" to fetch my task, '
         f"complete it using your workspace tools, and call gmd__report_task_done "
         f'with task_id="{task_id}" when finished.'
     )
+    if not include_mention:
+        return body
+    mention = app_mention.strip() or "@Gembridge"
+    return f"{mention} {body}"
 
 
 def check_gembridge_health(

@@ -137,6 +137,10 @@ def ask_cmd(
     ] = None,
     model: Annotated[str | None, typer.Option("--model", "-m", help="Gemini model name")] = None,
     chat_url: Annotated[str | None, typer.Option("--chat-url", help="Existing Gemini chat URL")] = None,
+    continue_session: Annotated[
+        bool,
+        typer.Option("--continue", help="Continue the last saved chat session for this profile and repo"),
+    ] = False,
     proxy: Annotated[str | None, typer.Option("--proxy", help="Proxy URL override")] = None,
     timezone: Annotated[str | None, typer.Option("--timezone", help="Expected IANA timezone")] = None,
     refresh_timezone: Annotated[bool, typer.Option("--refresh-timezone", help="Bypass GeoIP timezone cache")] = False,
@@ -191,6 +195,7 @@ def ask_cmd(
         profile_name=profile,
         cli_model=model,
         chat_url=chat_url,
+        continue_session=continue_session,
         cli_proxy=proxy,
         cli_timezone=timezone,
         refresh_timezone=refresh_timezone,
