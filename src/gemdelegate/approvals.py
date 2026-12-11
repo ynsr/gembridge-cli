@@ -56,6 +56,16 @@ def _normalize_space(text: str) -> str:
     return " ".join(text.split())
 
 
+def _earliest_match(text: str, patterns: tuple[re.Pattern[str], ...]) -> re.Match[str] | None:
+    """Return the match appearing earliest in text across patterns, breaking ties by pattern order."""
+    best: tuple[int, int, re.Match[str]] | None = None
+    for idx, pattern in enumerate(patterns):
+        match = pattern.search(text)
+        if match is not None and (best is None or (match.start(), idx) < (best[0], best[1])):
+            best = (match.start(), idx, match)
+    return best[2] if best is not None else None
+
+
 def parse_card_from_text_and_buttons(
     card_text: str,
     button_labels: list[str],
@@ -68,11 +78,9 @@ def parse_card_from_text_and_buttons(
     first_line = lines[0] if lines else ""
 
     app_name = ""
-    for pattern in (_APP_LABEL_RE, _ALLOW_APP_RE, _WANTS_APP_RE):
-        match = pattern.search(card_text)
-        if match:
-            app_name = _normalize_space(match.group(1))
-            break
+    app_match = _earliest_match(card_text, (_APP_LABEL_RE, _ALLOW_APP_RE, _WANTS_APP_RE))
+    if app_match is not None:
+        app_name = _normalize_space(app_match.group(1))
     if not app_name and first_line:
         colon_match = _HEADER_COLON_RE.match(first_line)
         if colon_match:
@@ -91,11 +99,9 @@ def parse_card_from_text_and_buttons(
                 break
 
     tool_name = ""
-    for pattern in (_TOOL_LABEL_RE, _VERB_TOOL_RE, _MCP_TOOL_RE):
-        match = pattern.search(card_text)
-        if match:
-            tool_name = match.group(1).strip().rstrip("?.!,;:")
-            break
+    tool_match = _earliest_match(card_text, (_TOOL_LABEL_RE, _VERB_TOOL_RE, _MCP_TOOL_RE))
+    if tool_match is not None:
+        tool_name = tool_match.group(1).strip().rstrip("?.!,;:")
 
     return CardInfo(app_name=app_name, tool_name=tool_name, buttons=buttons)
 
@@ -148,7 +154,7 @@ class ApprovalTracker:
                     None,
                     f"repeated always_allow loop detected for tool {card.tool_name!r}",
                 )
-            matches = [b for b in card.buttons if "always allow" in b.lower()]
+            matches = [b for b in card.buttons if "always allow" in b.lower() and not _NEGATIVE_ALLOW_RE.search(b)]
             if len(matches) != 1:
                 reason = (
                     "missing 'Always allow' button"

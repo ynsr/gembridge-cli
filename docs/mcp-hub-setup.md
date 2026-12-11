@@ -109,7 +109,7 @@ The M7 live protocol validates end-to-end behavior against real `gemini.google.c
    gmd doctor --json
    gmd status --profile <dev-profile> --json
    ```
-   Confirm `proxy`, `timezone`, `expected_country`, `auth`, and `gembridge_hub` all report `ok: true`.
+   Confirm `proxy`, `timezone`, `auth`, and `gembridge_hub` all report `ok: true`; `gmd doctor --json` surfaces the pinned `expected_country` in the `timezone` check detail (`country=<CC>`) and fails with `COUNTRY_MISMATCH` on drift.
 
 ### Test Cases
 
