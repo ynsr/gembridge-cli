@@ -128,6 +128,38 @@ def test_first_visible_uses_wait_for_and_falls_back():
     assert all(c[1] == "visible" for c in calls)
 
 
+def test_first_visible_retries_early_selector_when_it_appears_late():
+    from gemdelegate.backend import PlaywrightBackend
+
+    attempts: dict[str, int] = {}
+
+    class _FakeLoc:
+        def __init__(self, sel: str) -> None:
+            self._sel = sel
+
+        @property
+        def first(self) -> _FakeLoc:
+            return self
+
+        async def wait_for(self, *, state: str, timeout: int) -> None:
+            attempts[self._sel] = attempts.get(self._sel, 0) + 1
+            if self._sel == "sel-a" and attempts["sel-a"] >= 2:
+                return
+            await asyncio.sleep(0.01)
+            raise TimeoutError("not visible yet")
+
+    class _FakePage:
+        def locator(self, sel: str) -> _FakeLoc:
+            return _FakeLoc(sel)
+
+    be = PlaywrightBackend()
+    found = asyncio.run(
+        be._first_visible(_FakePage(), ("sel-a", "sel-b", "sel-c", "sel-d"), timeout_ms=500)
+    )
+    assert found is not None
+    assert attempts["sel-a"] == 2
+
+
 def test_stop_browser_process_escalates_to_sigkill(monkeypatch):
     import signal
 

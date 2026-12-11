@@ -330,7 +330,7 @@ async def ensure_task_mode(
 
     from .errors import GemdelegateError
 
-    btn = await first_visible(page, selectors, timeout_ms=3000 if required else 1000)
+    btn = await first_visible(page, selectors, timeout_ms=6000 if required else 1000)
     if btn is None:
         if required:
             raise GemdelegateError(

@@ -193,17 +193,18 @@ class PlaywrightBackend(GeminiBackend):
         if not selectors:
             return None
         deadline = time.monotonic() + max(timeout_ms, 0) / 1000.0
-        total = len(selectors)
-        for idx, sel in enumerate(selectors):
-            remaining_count = total - idx
-            remaining_ms = max(50, int((deadline - time.monotonic()) * 1000 / remaining_count))
-            loc = page.locator(sel).first
-            with contextlib.suppress(Exception):
-                await loc.wait_for(state="visible", timeout=remaining_ms)
-                return loc
+        probe_ms = min(150, max(50, timeout_ms // max(len(selectors), 1)))
+        while True:
+            for sel in selectors:
+                remaining_ms = max(50, int((deadline - time.monotonic()) * 1000))
+                loc = page.locator(sel).first
+                with contextlib.suppress(Exception):
+                    await loc.wait_for(state="visible", timeout=min(probe_ms, remaining_ms))
+                    return loc
+                if time.monotonic() >= deadline:
+                    return None
             if time.monotonic() >= deadline:
-                break
-        return None
+                return None
 
     async def _any_visible_now(self, page: Any, selectors: tuple[str, ...]) -> bool:
         for sel in selectors:
