@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 from urllib.parse import urlparse
 
+from .approvals import ApprovalTracker, handle_approval_card
 from .browser_cdp import BASE_LAUNCH_ARGS as BASE_LAUNCH_ARGS
 from .browser_cdp import build_chromium_args as build_chromium_args
 from .browser_cdp import close_profile_browser as _close_profile_browser
@@ -60,6 +61,7 @@ class GeminiBackend(ABC):
         max_concurrency: int, browser_binary: str = "", extra_args: list[str] | None = None,
         password_store: str = "auto", forbidden_emails_sha256: list[str] | None = None,
         webrtc_js_patch: bool = False, keep_alive: bool = True,
+        approval_tracker: ApprovalTracker | None = None, profile_name: str = "", task_id: str | None = None,
         on_delta: Callable[[str], None] | None = None, on_poll: Callable[[], AskResponse | None] | None = None,
     ) -> AskResponse: ...
 
@@ -106,11 +108,13 @@ class FakeBackend(GeminiBackend):
         max_concurrency: int, browser_binary: str = "", extra_args: list[str] | None = None,
         password_store: str = "auto", forbidden_emails_sha256: list[str] | None = None,
         webrtc_js_patch: bool = False, keep_alive: bool = True,
+        approval_tracker: ApprovalTracker | None = None, profile_name: str = "", task_id: str | None = None,
         on_delta: Callable[[str], None] | None = None, on_poll: Callable[[], AskResponse | None] | None = None,
     ) -> AskResponse:
         self.calls.append({
             "prompt": prompt, "model": model, "proxy_url": proxy_url, "timezone": timezone,
             "headed": headed, "webrtc_js_patch": webrtc_js_patch, "keep_alive": keep_alive,
+            "approval_tracker": approval_tracker, "profile_name": profile_name, "task_id": task_id,
         })
         if self.fail_before_stream is not None:
             raise self.fail_before_stream
@@ -337,6 +341,7 @@ class PlaywrightBackend(GeminiBackend):
         max_concurrency: int, browser_binary: str = "", extra_args: list[str] | None = None,
         password_store: str = "auto", forbidden_emails_sha256: list[str] | None = None,
         webrtc_js_patch: bool = False, keep_alive: bool = True,
+        approval_tracker: ApprovalTracker | None = None, profile_name: str = "", task_id: str | None = None,
         on_delta: Callable[[str], None] | None = None, on_poll: Callable[[], AskResponse | None] | None = None,
     ) -> AskResponse:
         from playwright.async_api import async_playwright
@@ -415,7 +420,13 @@ class PlaywrightBackend(GeminiBackend):
 
                     generating = await self._any_visible_now(page, self.selectors.stop_button)
                     tool_active = await self._any_visible_now(page, self.selectors.tool_activity_indicator)
-                    card_visible = await self._any_visible_now(page, self.selectors.approval_card)
+                    if approval_tracker is not None:
+                        card_visible = await handle_approval_card(
+                            page, self.selectors.approval_card, approval_tracker,
+                            profile=profile_name, task_id=task_id, poll_interval_ms=poll_interval_ms,
+                        )
+                    else:
+                        card_visible = await self._any_visible_now(page, self.selectors.approval_card)
                     if generating or tool_active or card_visible:
                         last_change = time.monotonic()
                     elif saw_response and (time.monotonic() - last_change) * 1000 >= settle_ms:

@@ -52,7 +52,8 @@ def register_cli_help_catalog() -> None:
                 safety=("mutates-remote",),
                 key_flags=(
                     "--file/-f/--prompt-file, --repo/--repo-path, --profile/-p,"
-                    " --model/-m, --headed/--headless, --allow-dom-fallback, --stream, --output/-o, --json"
+                    " --model/-m, --headed/--headless, --allow-dom-fallback, --approval-mode,"
+                    " --stream, --output/-o, --json"
                 ),
                 examples=(
                     "gemdelegate ask 'Hello'",

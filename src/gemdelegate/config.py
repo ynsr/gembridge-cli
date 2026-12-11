@@ -18,6 +18,7 @@ from .errors import GemdelegateError
 ProfileType = Literal["free", "paid"]
 TimezoneMode = Literal["strict", "auto"]
 PasswordStore = Literal["basic", "auto"]
+ApprovalMode = Literal["always_allow", "allow_once", "manual"]
 
 _PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
@@ -130,6 +131,38 @@ class McpConfig(pydantic.BaseModel):
         return v
 
 
+class ApprovalsConfig(pydantic.BaseModel):
+    model_config = {"extra": "forbid"}
+    default_mode: ApprovalMode = "always_allow"
+    per_tool: dict[str, ApprovalMode] = pydantic.Field(default_factory=dict)
+    allowed_apps: list[str] = pydantic.Field(default_factory=lambda: ["Gembridge"])
+    max_auto_approvals_per_ask: int = 25
+    max_same_tool_always_repeats: int = 2
+    click_delay_ms: int = 250
+    manual_timeout_s: float = 120.0
+
+    @pydantic.field_validator("max_auto_approvals_per_ask", "click_delay_ms")
+    @classmethod
+    def _non_negative_int(cls, v: int) -> int:
+        if v < 0:
+            raise ValueError("value must be >= 0")
+        return v
+
+    @pydantic.field_validator("max_same_tool_always_repeats")
+    @classmethod
+    def _at_least_one(cls, v: int) -> int:
+        if v < 1:
+            raise ValueError("max_same_tool_always_repeats must be >= 1")
+        return v
+
+    @pydantic.field_validator("manual_timeout_s")
+    @classmethod
+    def _positive_timeout(cls, v: float) -> float:
+        if v <= 0:
+            raise ValueError("manual_timeout_s must be > 0")
+        return v
+
+
 class SelectorsConfig(pydantic.BaseModel):
     model_config = {"extra": "forbid"}
     composer: list[str] = []
@@ -181,6 +214,7 @@ class Config(pydantic.BaseModel):
     pacing: PacingConfig = PacingConfig()
     limits: LimitsConfig = LimitsConfig()
     mcp: McpConfig = pydantic.Field(default_factory=McpConfig)
+    approvals: ApprovalsConfig = pydantic.Field(default_factory=ApprovalsConfig)
     selectors: SelectorsConfig = SelectorsConfig()
     profiles: dict[str, ProfileConfig] = {}
 

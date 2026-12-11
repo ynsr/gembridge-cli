@@ -1,0 +1,277 @@
+"""approvals.py: MCP approval card parsing, policy engine, JSONL audit log, and async handler."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import os
+import re
+import time
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Literal, NamedTuple
+
+from .config import ApprovalMode, ApprovalsConfig, state_dir
+from .errors import GemdelegateError
+
+APPROVALS_AUDIT_FILENAME = "approvals_audit.jsonl"
+
+ApprovalAction = Literal["click_always", "click_once", "wait_manual", "halt"]
+
+_APP_LABEL_RE = re.compile(r"(?im)^[ \t]*app[ \t]*:[ \t]*([A-Za-z0-9_.-]+(?:[ \t]+[A-Za-z0-9_.-]+)?)[ \t]*$")
+_ALLOW_APP_RE = re.compile(
+    r"(?i)\ballow[ \t]+([A-Za-z0-9_.-]+(?:[ \t]+[A-Za-z0-9_.-]+)?)[ \t]+to[ \t]+(?:run|use|call|execute)\b"
+)
+_WANTS_APP_RE = re.compile(
+    r"(?i)\b([A-Za-z0-9_.-]+)[ \t]+wants[ \t]+to[ \t]+(?:run|use|call|execute)\b"
+)
+
+_TOOL_LABEL_RE = re.compile(r"(?im)^\s*tool\s*:\s*([A-Za-z0-9_.:/-]+)")
+_VERB_TOOL_RE = re.compile(
+    r"(?i)\b(?:to|wants\s+to)\s+(?:run|use|call|execute)\s+(?:tool\s+)?[`'\"]?([A-Za-z0-9_.:/-]+)[`'\"]?"
+)
+_MCP_TOOL_RE = re.compile(r"\b([A-Za-z0-9_-]+__[A-Za-z0-9_-]+)\b")
+
+
+class CardInfo(NamedTuple):
+    app_name: str
+    tool_name: str
+    buttons: tuple[str, ...]
+
+
+class ApprovalDecision(NamedTuple):
+    action: ApprovalAction
+    target_button: str | None
+    reason: str
+
+
+def _normalize_space(text: str) -> str:
+    return " ".join(text.split())
+
+
+def parse_card_from_text_and_buttons(
+    card_text: str,
+    button_labels: list[str],
+    known_apps: list[str],
+) -> CardInfo:
+    """Extract normalized app_name, tool_name, and button labels from approval card DOM text."""
+    buttons = tuple(lbl for raw in button_labels if (lbl := _normalize_space(raw)))
+
+    app_name = ""
+    for pattern in (_APP_LABEL_RE, _ALLOW_APP_RE, _WANTS_APP_RE):
+        match = pattern.search(card_text)
+        if match:
+            app_name = _normalize_space(match.group(1))
+            break
+    if not app_name:
+        for known in known_apps:
+            candidate = known.strip()
+            if candidate and re.search(rf"\b{re.escape(candidate)}\b", card_text, re.IGNORECASE):
+                app_name = candidate
+                break
+
+    tool_name = ""
+    for pattern in (_TOOL_LABEL_RE, _VERB_TOOL_RE, _MCP_TOOL_RE):
+        match = pattern.search(card_text)
+        if match:
+            tool_name = match.group(1).strip().rstrip("?.!,;:")
+            break
+
+    return CardInfo(app_name=app_name, tool_name=tool_name, buttons=buttons)
+
+
+class ApprovalTracker:
+    """Per-ask stateful policy evaluator and JSONL auditor for MCP approval cards."""
+
+    def __init__(
+        self,
+        cfg: ApprovalsConfig,
+        *,
+        cli_override: ApprovalMode | None = None,
+        audit_path: Path | None = None,
+    ) -> None:
+        self.cfg = cfg
+        self.cli_override = cli_override
+        self.total_auto_clicks = 0
+        self.always_clicks_per_tool: dict[str, int] = {}
+        self._audit_path = audit_path
+
+    def resolve_mode(self, tool_name: str) -> ApprovalMode:
+        if self.cli_override is not None:
+            return self.cli_override
+        if tool_name in self.cfg.per_tool:
+            return self.cfg.per_tool[tool_name]
+        return self.cfg.default_mode
+
+    def evaluate(self, card: CardInfo) -> ApprovalDecision:
+        allowed = {a.strip().lower() for a in self.cfg.allowed_apps if a.strip()}
+        app_norm = card.app_name.strip().lower()
+        if not app_norm or app_norm not in allowed:
+            return ApprovalDecision("halt", None, f"foreign or unrecognized app: {card.app_name!r}")
+
+        mode = self.resolve_mode(card.tool_name)
+        if mode == "manual":
+            return ApprovalDecision("wait_manual", None, "manual approval mode configured")
+
+        if self.total_auto_clicks >= self.cfg.max_auto_approvals_per_ask:
+            return ApprovalDecision(
+                "halt",
+                None,
+                f"max_auto_approvals_per_ask exceeded ({self.cfg.max_auto_approvals_per_ask})",
+            )
+
+        if mode == "always_allow":
+            repeats = self.always_clicks_per_tool.get(card.tool_name, 0)
+            if repeats >= self.cfg.max_same_tool_always_repeats:
+                return ApprovalDecision(
+                    "halt",
+                    None,
+                    f"repeated always_allow loop detected for tool {card.tool_name!r}",
+                )
+            matches = [b for b in card.buttons if "always allow" in b.lower()]
+            if len(matches) != 1:
+                reason = (
+                    "missing 'Always allow' button"
+                    if not matches
+                    else f"ambiguous 'Always allow' buttons: {matches}"
+                )
+                return ApprovalDecision("halt", None, reason)
+            self.total_auto_clicks += 1
+            self.always_clicks_per_tool[card.tool_name] = repeats + 1
+            return ApprovalDecision("click_always", matches[0], "auto-approved (always_allow)")
+
+        # mode == "allow_once"
+        once_matches = [b for b in card.buttons if "allow once" in b.lower()]
+        matches = once_matches or [
+            b for b in card.buttons if "allow" in b.lower() and "always" not in b.lower()
+        ]
+        if len(matches) != 1:
+            reason = (
+                "missing 'Allow once' button"
+                if not matches
+                else f"ambiguous 'Allow once' buttons: {matches}"
+            )
+            return ApprovalDecision("halt", None, reason)
+        self.total_auto_clicks += 1
+        return ApprovalDecision("click_once", matches[0], "auto-approved (allow_once)")
+
+    def log_audit(
+        self,
+        profile: str,
+        task_id: str | None,
+        card: CardInfo,
+        decision: ApprovalDecision,
+    ) -> Path:
+        path = self._audit_path or (state_dir() / APPROVALS_AUDIT_FILENAME)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        entry = {
+            "timestamp": datetime.now(UTC).isoformat(),
+            "profile": profile,
+            "task_id": task_id,
+            "app_name": card.app_name,
+            "tool_name": card.tool_name,
+            "mode": self.resolve_mode(card.tool_name),
+            "action": decision.action,
+            "target_button": decision.target_button,
+            "reason": decision.reason,
+        }
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, sort_keys=True) + "\n")
+        with contextlib.suppress(OSError):
+            os.chmod(path, 0o600)
+        return path
+
+
+async def _find_visible_card(page: Any, selectors: tuple[str, ...]) -> Any | None:
+    for sel in selectors:
+        with contextlib.suppress(Exception):
+            loc = page.locator(sel).first
+            if await loc.is_visible():
+                return loc
+    return None
+
+
+async def handle_approval_card(
+    page: Any,
+    approval_card_selectors: tuple[str, ...],
+    tracker: ApprovalTracker,
+    *,
+    profile: str = "",
+    task_id: str | None = None,
+    poll_interval_ms: int = 150,
+    sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> bool:
+    """Detect, evaluate, audit, and act on a visible MCP approval card.
+
+    Returns True if a card was visible and handled (clicked or manually resolved),
+    False if no card is currently visible. Raises GemdelegateError("UNRECOGNIZED_CARD")
+    on any fail-closed halt or manual timeout.
+    """
+    card_loc = await _find_visible_card(page, approval_card_selectors)
+    if card_loc is None:
+        return False
+
+    card_text = ""
+    with contextlib.suppress(Exception):
+        card_text = str(await card_loc.inner_text()).strip()
+
+    btn_elements: list[tuple[str, Any]] = []
+    with contextlib.suppress(Exception):
+        btns = card_loc.locator("button")
+        count = await btns.count()
+        for idx in range(count):
+            btn = btns.nth(idx)
+            visible = True
+            with contextlib.suppress(Exception):
+                visible = bool(await btn.is_visible())
+            if not visible:
+                continue
+            label = _normalize_space(str(await btn.inner_text()))
+            if label:
+                btn_elements.append((label, btn))
+
+    card = parse_card_from_text_and_buttons(
+        card_text,
+        [lbl for lbl, _ in btn_elements],
+        tracker.cfg.allowed_apps,
+    )
+    decision = tracker.evaluate(card)
+    tracker.log_audit(profile, task_id, card, decision)
+
+    if decision.action == "halt":
+        raise GemdelegateError(
+            "UNRECOGNIZED_CARD",
+            decision.reason,
+            "inspect headed browser and run `gmd profile resume <name>`",
+        )
+
+    if decision.action == "wait_manual":
+        deadline = time.monotonic() + tracker.cfg.manual_timeout_s
+        step_s = max(poll_interval_ms, 10) / 1000.0
+        while True:
+            if await _find_visible_card(page, approval_card_selectors) is None:
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise GemdelegateError(
+                    "UNRECOGNIZED_CARD",
+                    f"manual approval timed out after {tracker.cfg.manual_timeout_s}s",
+                    "inspect headed browser and run `gmd profile resume <name>`",
+                )
+            await sleep_fn(min(step_s, remaining))
+
+    # click_always or click_once: fixed deterministic delay, zero jitter
+    if tracker.cfg.click_delay_ms > 0:
+        await sleep_fn(tracker.cfg.click_delay_ms / 1000.0)
+
+    target_btn = next((el for lbl, el in btn_elements if lbl == decision.target_button), None)
+    if target_btn is None:
+        raise GemdelegateError(
+            "UNRECOGNIZED_CARD",
+            f"matched approval button {decision.target_button!r} unavailable",
+            "inspect headed browser and run `gmd profile resume <name>`",
+        )
+    await target_btn.click()
+    return True

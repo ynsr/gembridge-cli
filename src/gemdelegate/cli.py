@@ -7,7 +7,7 @@ import os
 import sys
 from enum import StrEnum
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 
 import typer
 import typer.completion
@@ -28,7 +28,7 @@ from .cli_profile import (
     is_no_color,
     profile_app,
 )
-from .config import Config, load_config
+from .config import ApprovalMode, Config, load_config
 from .doctor import run_doctor
 from .errors import EXIT_ERROR, GemdelegateError
 from .login import run_login
@@ -53,6 +53,12 @@ class Shell(StrEnum):
     bash = "bash"
     zsh = "zsh"
     fish = "fish"
+
+
+class ApprovalModeArg(StrEnum):
+    always_allow = "always_allow"
+    allow_once = "allow_once"
+    manual = "manual"
 
 
 app = typer.Typer(
@@ -140,6 +146,10 @@ def ask_cmd(
         bool,
         typer.Option("--allow-dom-fallback", help="Fall back to direct DOM mode if GemBridge MCP hub is unavailable"),
     ] = False,
+    approval_mode: Annotated[
+        ApprovalModeArg | None,
+        typer.Option("--approval-mode", help="MCP approval card policy (always_allow|allow_once|manual)"),
+    ] = None,
     stream: Annotated[bool, typer.Option("--stream", help="Stream response deltas")] = False,
     output: OutputOpt = None,
     as_json: JsonFlag = False,
@@ -176,6 +186,7 @@ def ask_cmd(
         timeout_s=timeout,
         headed=headed,
         allow_dom_fallback=allow_dom_fallback,
+        approval_mode=cast(ApprovalMode, approval_mode.value) if approval_mode is not None else None,
         on_start=_on_start if stream else None,
         on_delta=_on_delta if stream else None,
     )

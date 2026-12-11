@@ -13,8 +13,9 @@ from typing import NamedTuple, TextIO
 
 import httpx
 
+from .approvals import ApprovalTracker
 from .backend import AskResponse, GeminiBackend, PlaywrightBackend
-from .config import Config, ProfileConfig
+from .config import ApprovalMode, Config, ProfileConfig
 from .errors import GemdelegateError
 from .locking import active_slot_count
 from .pacing import enforce_pacing, record_prompt_sent
@@ -95,6 +96,7 @@ def execute_ask(
     timeout_s: float | None = None,
     headed: bool | None = None,
     allow_dom_fallback: bool = False,
+    approval_mode: ApprovalMode | None = None,
     cwd: Path | None = None,
     stdin: TextIO | None = None,
     backend: GeminiBackend | None = None,
@@ -194,6 +196,7 @@ def execute_ask(
             on_poll_cb = _poll_task
 
         be = backend or PlaywrightBackend(cfg.selectors)
+        tracker = ApprovalTracker(cfg.approvals, cli_override=approval_mode)
         enforce_pacing(acquired.name, model, cfg.pacing)
         record_prompt_sent(acquired.name, model)
         try:
@@ -216,6 +219,9 @@ def execute_ask(
                     forbidden_emails_sha256=cfg.forbidden_emails_sha256,
                     webrtc_js_patch=cfg.browser.webrtc_js_patch,
                     keep_alive=cfg.browser.keep_alive,
+                    approval_tracker=tracker,
+                    profile_name=acquired.name,
+                    task_id=task.task_id if task is not None else None,
                     on_delta=delta_cb,
                     on_poll=on_poll_cb,
                 )
