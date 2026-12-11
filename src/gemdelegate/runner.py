@@ -13,6 +13,7 @@ from typing import NamedTuple, TextIO
 
 import httpx
 
+from .acceptance import build_acceptance_retry_prompt, run_acceptance_commands
 from .approvals import ApprovalTracker
 from .backend import AskResponse, GeminiBackend, PlaywrightBackend
 from .config import ApprovalMode, Config, ProfileConfig
@@ -53,6 +54,8 @@ class AskResult(NamedTuple):
     commands_run: tuple[str, ...] = ()
     untrusted: bool = True
     reply_excerpt: str = ""
+    acceptance_passed: bool | None = None
+    acceptance_attempts: int = 0
 
 
 class StatusResult(NamedTuple):
@@ -102,6 +105,9 @@ def execute_ask(
     allow_dom_fallback: bool = False,
     approval_mode: ApprovalMode | None = None,
     no_nudge: bool = False,
+    acceptance: list[str] | None = None,
+    acceptance_retries: int | None = None,
+    acceptance_timeout_s: float | None = None,
     dump_dom: Path | None = None,
     cwd: Path | None = None,
     stdin: TextIO | None = None,
@@ -303,7 +309,7 @@ def execute_ask(
             if reported is None:
                 reported = read_task_report(task.task_id)
             if reported is not None:
-                return AskResult(
+                result = AskResult(
                     response=reported.summary,
                     model=ans.model,
                     profile=acquired.name,
@@ -320,7 +326,27 @@ def execute_ask(
                     commands_run=tuple(reported.commands_run),
                     untrusted=True,
                 )
-            return AskResult(
+            else:
+                return AskResult(
+                    response=ans.response,
+                    model=ans.model,
+                    profile=acquired.name,
+                    profile_type=acquired.profile.type,
+                    chat_url=ans.chat_url,
+                    repo_path=prepared.repo_path,
+                    elapsed_ms=elapsed_ms,
+                    completed_at=_utc_iso(),
+                    status="completed_unreported",
+                    outcome="completed",
+                    task_id=task.task_id,
+                    summary=ans.response,
+                    changed_files=(),
+                    commands_run=(),
+                    untrusted=True,
+                    reply_excerpt=excerpt_text(ans.response),
+                )
+        else:
+            result = AskResult(
                 response=ans.response,
                 model=ans.model,
                 profile=acquired.name,
@@ -329,33 +355,166 @@ def execute_ask(
                 repo_path=prepared.repo_path,
                 elapsed_ms=elapsed_ms,
                 completed_at=_utc_iso(),
-                status="completed_unreported",
+                status="ok",
                 outcome="completed",
-                task_id=task.task_id,
+                task_id=None,
                 summary=ans.response,
                 changed_files=(),
                 commands_run=(),
                 untrusted=True,
-                reply_excerpt=excerpt_text(ans.response),
             )
 
-        return AskResult(
-            response=ans.response,
-            model=ans.model,
-            profile=acquired.name,
-            profile_type=acquired.profile.type,
-            chat_url=ans.chat_url,
-            repo_path=prepared.repo_path,
-            elapsed_ms=elapsed_ms,
-            completed_at=_utc_iso(),
-            status="ok",
-            outcome="completed",
-            task_id=None,
-            summary=ans.response,
-            changed_files=(),
-            commands_run=(),
-            untrusted=True,
-        )
+        if not acceptance or result.status != "ok":
+            return result
+
+        accept_cwd = Path(prepared.repo_path) if prepared.repo_path else (cwd or Path.cwd())
+        max_retries = cfg.mcp.acceptance_retries if acceptance_retries is None else max(0, acceptance_retries)
+        acc_timeout = cfg.mcp.acceptance_timeout_s if acceptance_timeout_s is None else acceptance_timeout_s
+        attempts = 0
+        while True:
+            attempts += 1
+            acc_res = run_acceptance_commands(acceptance, cwd=accept_cwd, timeout_s=acc_timeout)
+            if acc_res.passed:
+                return result._replace(
+                    elapsed_ms=int((time.monotonic() - t0) * 1000),
+                    completed_at=_utc_iso(),
+                    acceptance_passed=True,
+                    acceptance_attempts=attempts,
+                )
+            if attempts > max_retries:
+                return result._replace(
+                    elapsed_ms=int((time.monotonic() - t0) * 1000),
+                    completed_at=_utc_iso(),
+                    status="acceptance_failed",
+                    acceptance_passed=False,
+                    acceptance_attempts=attempts,
+                )
+            retry_prompt = build_acceptance_retry_prompt(
+                prepared.raw_prompt,
+                acc_res,
+                attempt=attempts,
+                max_attempts=max_retries,
+            )
+            retry_task: TaskRecord | None = None
+            retry_reported: TaskReport | None = None
+            retry_on_poll: Callable[[], AskResponse | None] | None = None
+            retry_nudge: str | None = None
+            retry_nudge_wait = 0.0
+            retry_chat_url = result.chat_url or effective_chat_url
+            if use_mcp:
+                repo_p = Path(prepared.repo_path) if prepared.repo_path else None
+                retry_task = enqueue_task(
+                    retry_prompt,
+                    repo_path=repo_p,
+                    workspace_roots=cfg.mcp.workspace_roots,
+                    ttl_s=cfg.mcp.task_ttl_s,
+                    max_prompt_bytes=cfg.mcp.max_prompt_bytes,
+                )
+                retry_prompt_to_send = build_wakeup_prompt(
+                    retry_task.task_id, cfg.mcp.app_mention, include_mention=False
+                )
+                if cfg.mcp.nudge_enabled and not no_nudge:
+                    retry_nudge = (
+                        f"Please call {cfg.mcp.app_mention} gmd__report_task_done for task_id '{retry_task.task_id}' "
+                        "now with your outcome and summary."
+                    )
+                    retry_nudge_wait = cfg.mcp.nudge_wait_s
+
+                def _poll_retry(
+                    _task: TaskRecord = retry_task,
+                    _chat_url: str | None = retry_chat_url,
+                ) -> AskResponse | None:
+                    nonlocal retry_reported
+                    rep = read_task_report(_task.task_id)
+                    if rep is not None:
+                        retry_reported = rep
+                        return AskResponse(response=rep.summary, model=model, chat_url=_chat_url or "")
+                    return None
+
+                retry_on_poll = _poll_retry
+            else:
+                retry_prompt_to_send = retry_prompt
+
+            enforce_pacing(acquired.name, model, cfg.pacing)
+            record_prompt_sent(acquired.name, model)
+            retry_ans = asyncio.run(
+                be.ask(
+                    prompt=retry_prompt_to_send,
+                    profile_dir=acquired.profile_dir,
+                    proxy_url=proxy_url,
+                    timezone=tz_res.active_tz,
+                    model=model,
+                    chat_url=retry_chat_url,
+                    timeout_s=timeout_s if timeout_s is not None else float(cfg.limits.timeout_s),
+                    poll_interval_ms=cfg.limits.poll_interval_ms,
+                    settle_ms=cfg.limits.settle_ms,
+                    headed=use_headed,
+                    max_concurrency=acquired.profile.max_concurrency,
+                    browser_binary=acquired.profile.browser_binary,
+                    extra_args=acquired.profile.extra_args,
+                    password_store=acquired.profile.password_store,
+                    forbidden_emails_sha256=cfg.forbidden_emails_sha256,
+                    webrtc_js_patch=cfg.browser.webrtc_js_patch,
+                    keep_alive=cfg.browser.keep_alive,
+                    approval_tracker=tracker,
+                    profile_name=acquired.name,
+                    task_id=retry_task.task_id if retry_task is not None else None,
+                    on_delta=delta_cb,
+                    on_poll=retry_on_poll,
+                    nudge_prompt=retry_nudge,
+                    nudge_wait_s=retry_nudge_wait,
+                    is_continuation=True,
+                    **({"dump_dom_dir": dump_dom} if dump_dom is not None else {}),
+                )
+            )
+            if retry_task is not None:
+                if retry_reported is None:
+                    retry_reported = read_task_report(retry_task.task_id)
+                if retry_reported is None:
+                    return AskResult(
+                        response=retry_ans.response,
+                        model=retry_ans.model,
+                        profile=acquired.name,
+                        profile_type=acquired.profile.type,
+                        chat_url=retry_ans.chat_url or result.chat_url,
+                        repo_path=prepared.repo_path,
+                        elapsed_ms=int((time.monotonic() - t0) * 1000),
+                        completed_at=_utc_iso(),
+                        status="completed_unreported",
+                        outcome="completed",
+                        task_id=retry_task.task_id,
+                        summary=retry_ans.response,
+                        changed_files=(),
+                        commands_run=(),
+                        untrusted=True,
+                        reply_excerpt=excerpt_text(retry_ans.response),
+                        acceptance_passed=False,
+                        acceptance_attempts=attempts,
+                    )
+                result = AskResult(
+                    response=retry_reported.summary,
+                    model=retry_ans.model,
+                    profile=acquired.name,
+                    profile_type=acquired.profile.type,
+                    chat_url=retry_ans.chat_url or result.chat_url,
+                    repo_path=prepared.repo_path,
+                    elapsed_ms=int((time.monotonic() - t0) * 1000),
+                    completed_at=_utc_iso(),
+                    status="ok",
+                    outcome=retry_reported.outcome,
+                    task_id=retry_task.task_id,
+                    summary=retry_reported.summary,
+                    changed_files=tuple(retry_reported.changed_files),
+                    commands_run=tuple(retry_reported.commands_run),
+                    untrusted=True,
+                )
+            else:
+                result = result._replace(
+                    response=retry_ans.response,
+                    model=retry_ans.model,
+                    chat_url=retry_ans.chat_url or result.chat_url,
+                    summary=retry_ans.response,
+                )
     finally:
         acquired.lease.release()
         if be is not None and not cfg.browser.keep_alive:

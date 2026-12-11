@@ -31,7 +31,7 @@ from .cli_profile import (
 from .config import ApprovalMode, Config, load_config
 from .doctor import run_doctor
 from .dom_inspect import render_text
-from .errors import EXIT_COMPLETED_UNREPORTED, EXIT_ERROR, GemdelegateError
+from .errors import EXIT_ACCEPTANCE_FAILED, EXIT_COMPLETED_UNREPORTED, EXIT_ERROR, GemdelegateError
 from .inspect_runner import execute_inspect
 from .login import run_login
 from .mcp_stdio import run_stdio_server
@@ -74,7 +74,7 @@ app = typer.Typer(
     help=(
         "CLI bridge to Gemini Web via standalone Chrome/Chromium/Brave + loopback CDP.\n\n"
         "Exit codes: 0 success, 1 error, 2 usage/config, 3 network/proxy, 4 partial, "
-        "5 needs_human, 6 rate_limited, 7 completed_unreported."
+        "5 needs_human, 6 rate_limited, 7 completed_unreported, 8 acceptance_failed."
     ),
 )
 app.add_typer(profile_app, name="profile")
@@ -164,6 +164,18 @@ def ask_cmd(
         bool,
         typer.Option("--no-nudge", help="Disable deterministic MCP completion nudge"),
     ] = False,
+    acceptance: Annotated[
+        list[str] | None,
+        typer.Option("--acceptance", help="Host-side acceptance shell command to run after completion (repeatable)"),
+    ] = None,
+    acceptance_retries: Annotated[
+        int | None,
+        typer.Option("--acceptance-retries", help="Max acceptance retry attempts"),
+    ] = None,
+    acceptance_timeout: Annotated[
+        float | None,
+        typer.Option("--acceptance-timeout", help="Timeout per acceptance command in seconds"),
+    ] = None,
     stream: Annotated[bool, typer.Option("--stream", help="Stream response deltas")] = False,
     dump_dom: Annotated[
         Path | None,
@@ -207,6 +219,9 @@ def ask_cmd(
         allow_dom_fallback=allow_dom_fallback,
         approval_mode=cast(ApprovalMode, approval_mode.value) if approval_mode is not None else None,
         no_nudge=no_nudge,
+        acceptance=acceptance,
+        acceptance_retries=acceptance_retries,
+        acceptance_timeout_s=acceptance_timeout,
         dump_dom=dump_dom,
         on_start=_on_start if stream else None,
         on_delta=_on_delta if stream else None,
@@ -217,6 +232,8 @@ def ask_cmd(
         emit_ask_result(result, fmt, no_color=is_no_color())
     if result.status == "completed_unreported":
         raise typer.Exit(code=EXIT_COMPLETED_UNREPORTED)
+    if result.status == "acceptance_failed":
+        raise typer.Exit(code=EXIT_ACCEPTANCE_FAILED)
 
 
 @app.command("login")
