@@ -267,6 +267,20 @@ def test_html_to_markdown_edge_cases_and_fingerprint():
     assert response_fingerprint("turn 1") != response_fingerprint("turn 2")
 
 
+def test_html_to_markdown_dynamic_code_fence_for_nested_backticks():
+    nested_md = (
+        '<pre><code class="language-markdown"># Doc\n\n\n'
+        "```python\nprint('hi')\n```\n"
+        "</code></pre>"
+    )
+    md = html_to_markdown(nested_md)
+    assert md.startswith("````markdown\n# Doc\n\n\n```python\nprint('hi')\n```\n````")
+
+    four_ticks = "<pre><code>````\ninner\n````</code></pre>"
+    md4 = html_to_markdown(four_ticks)
+    assert md4 == "`````\n````\ninner\n````\n`````"
+
+
 def test_fixture_page_state_and_account_extraction(capsys):
     be = PlaywrightBackend()
 
@@ -306,17 +320,23 @@ def test_select_model_verifies_picker_label_after_click():
     be = PlaywrightBackend()
 
     class _FakeBtn:
-        def __init__(self, state: dict[str, str]) -> None:
+        def __init__(self, state: dict[str, Any]) -> None:
             self._state = state
 
         async def click(self) -> None:
             return None
 
         async def inner_text(self) -> str:
-            return self._state["picker_label"]
+            reads = self._state.get("reads", 0)
+            self._state["reads"] = reads + 1
+            delayed = self._state.get("delayed_label")
+            delay_reads = self._state.get("delay_reads", 0)
+            if delayed is not None and reads >= delay_reads:
+                self._state["picker_label"] = delayed
+            return str(self._state["picker_label"])
 
     class _FakeOption:
-        def __init__(self, text: str, state: dict[str, str], apply_label: str) -> None:
+        def __init__(self, text: str, state: dict[str, Any], apply_label: str) -> None:
             self._text = text
             self._state = state
             self._apply_label = apply_label
@@ -325,7 +345,8 @@ def test_select_model_verifies_picker_label_after_click():
             return self._text
 
         async def click(self) -> None:
-            self._state["picker_label"] = self._apply_label
+            if "delayed_label" not in self._state:
+                self._state["picker_label"] = self._apply_label
 
     class _FakeOptionList:
         def __init__(self, items: list[_FakeOption]) -> None:
@@ -338,7 +359,7 @@ def test_select_model_verifies_picker_label_after_click():
             return self._items[idx]
 
     class _FakePage:
-        def __init__(self, state: dict[str, str], apply_label: str) -> None:
+        def __init__(self, state: dict[str, Any], apply_label: str) -> None:
             self.state = state
             self.btn = _FakeBtn(state)
             self.opts = [_FakeOption("Gemini 2.5 Pro", state, apply_label)]
@@ -348,23 +369,31 @@ def test_select_model_verifies_picker_label_after_click():
                 return _FakeOptionList(self.opts)
             return _FakeOptionList([])
 
-    # Case 1: picker label reflects selected model -> succeeds
-    ok_state = {"picker_label": "Gemini Flash"}
-    ok_page = _FakePage(ok_state, apply_label="Gemini 2.5 Pro")
-
-    async def _first_vis_ok(page: Any, selectors: tuple[str, ...], timeout_ms: int = 3000) -> Any:
+    async def _first_vis(page: Any, selectors: tuple[str, ...], timeout_ms: int = 3000) -> Any:
         if selectors == be.selectors.model_picker_button:
             return page.btn
         return page.opts[0]
 
-    be._first_visible = _first_vis_ok  # type: ignore[method-assign]
-    asyncio.run(be._select_model(ok_page, "2.5 Pro"))
+    be._first_visible = _first_vis  # type: ignore[method-assign]
 
-    # Case 2: picker label stays on old model -> raises MODEL_NOT_FOUND
-    bad_state = {"picker_label": "Gemini Flash"}
-    bad_page = _FakePage(bad_state, apply_label="Gemini Flash")
+    # Case 1: picker label reflects selected model immediately -> succeeds
+    ok_page = _FakePage({"picker_label": "Gemini Flash"}, apply_label="Gemini 2.5 Pro")
+    asyncio.run(be._select_model(ok_page, "2.5 Pro", verify_timeout_s=0.1, verify_poll_s=0.005))
+
+    # Case 2: picker label updates after a few poll ticks (post-click race) -> succeeds
+    delayed_state: dict[str, Any] = {
+        "picker_label": "Gemini Flash",
+        "delayed_label": "Gemini 2.5 Pro",
+        "delay_reads": 3,
+    }
+    delayed_page = _FakePage(delayed_state, apply_label="Gemini 2.5 Pro")
+    asyncio.run(be._select_model(delayed_page, "2.5 Pro", verify_timeout_s=0.5, verify_poll_s=0.005))
+    assert delayed_state["reads"] == 4
+
+    # Case 3: picker label stays on old model -> raises MODEL_NOT_FOUND
+    bad_page = _FakePage({"picker_label": "Gemini Flash"}, apply_label="Gemini Flash")
     with pytest.raises(GemdelegateError) as exc_info:
-        asyncio.run(be._select_model(bad_page, "2.5 Pro"))
+        asyncio.run(be._select_model(bad_page, "2.5 Pro", verify_timeout_s=0.03, verify_poll_s=0.005))
     assert exc_info.value.code == "MODEL_NOT_FOUND"
     assert "verification failed" in exc_info.value.message
 

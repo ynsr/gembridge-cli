@@ -11,6 +11,8 @@ from typing import Any
 _IGNORED_TAGS = frozenset({"button", "svg", "mat-icon", "script", "style"})
 _LANG_RE = re.compile(r"\b(?:language|lang)-([A-Za-z0-9_+-]+)\b")
 _WS_RE = re.compile(r"\s+")
+_BACKTICK_RUN_RE = re.compile(r"`+")
+_FENCE_OPEN_RE = re.compile(r"^(`{3,})")
 
 
 class _HtmlToMarkdownParser(HTMLParser):
@@ -123,7 +125,13 @@ class _HtmlToMarkdownParser(HTMLParser):
 
         if tag == "pre" and self._in_pre:
             code_text = "".join(self._pre_buf).strip("\r\n")
-            fence = f"```{self._pre_lang}\n{code_text}\n```" if code_text else f"```{self._pre_lang}\n```"
+            max_run = max((len(m.group(0)) for m in _BACKTICK_RUN_RE.finditer(code_text)), default=0)
+            fence_ticks = "`" * max(3, max_run + 1)
+            fence = (
+                f"{fence_ticks}{self._pre_lang}\n{code_text}\n{fence_ticks}"
+                if code_text
+                else f"{fence_ticks}{self._pre_lang}\n{fence_ticks}"
+            )
             self._in_pre = False
             self._pre_lang = ""
             self._pre_buf = []
@@ -194,16 +202,23 @@ def _normalize_markdown(text: str) -> str:
     """Clean trailing spaces and collapse excess blank lines outside fenced blocks."""
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     out: list[str] = []
-    in_fence = False
+    fence_len = 0
     blank_run = 0
     for line in lines:
         stripped = line.strip()
-        if stripped.startswith("```"):
-            in_fence = not in_fence
-            blank_run = 0
-            out.append(line.rstrip())
-            continue
-        if in_fence:
+        if fence_len == 0:
+            m = _FENCE_OPEN_RE.match(stripped)
+            if m:
+                fence_len = len(m.group(1))
+                blank_run = 0
+                out.append(line.rstrip())
+                continue
+        else:
+            if len(stripped) >= fence_len and set(stripped) == {"`"}:
+                fence_len = 0
+                blank_run = 0
+                out.append(line.rstrip())
+                continue
             out.append(line)
             continue
         cleaned = line.rstrip()

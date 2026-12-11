@@ -227,17 +227,11 @@ class PlaywrightBackend(GeminiBackend):
         # 1. Language-independent HTTP response status checks (429 / 403)
         for resp_url, status in list(http_statuses or ()):
             if status == 429:
-                raise GemdelegateError(
-                    "RATE_LIMITED",
-                    f"Gemini returned HTTP 429 ({resp_url})",
-                    "wait for rate limit cooldown; do not switch profiles to bypass limits",
-                )
+                raise GemdelegateError("RATE_LIMITED", f"Gemini returned HTTP 429 ({resp_url})",
+                    "wait for rate limit cooldown; do not switch profiles to bypass limits")
             if status == 403 and "gemini.google.com" in resp_url:
-                raise GemdelegateError(
-                    "VERIFICATION_REQUIRED",
-                    f"Gemini returned HTTP 403 ({resp_url})",
-                    "inspect the profile in a headed browser and run `gmd profile resume <name>`",
-                )
+                raise GemdelegateError("VERIFICATION_REQUIRED", f"Gemini returned HTTP 403 ({resp_url})",
+                    "inspect the profile in a headed browser and run `gmd profile resume <name>`")
 
         # 2. Language-independent URL redirect checks
         url = str(getattr(page, "url", "") or "")
@@ -246,14 +240,11 @@ class PlaywrightBackend(GeminiBackend):
         path = (parsed.path or "").lower()
         if host == "accounts.google.com" or host.endswith(".accounts.google.com"):
             raise GemdelegateError(
-                "LOGIN_REQUIRED",
-                f"redirected to Google sign-in ({url})",
-                "run `gmd login --profile <name>`",
+                "LOGIN_REQUIRED", f"redirected to Google sign-in ({url})", "run `gmd login --profile <name>`"
             )
         if "/sorry/" in path or path == "/sorry":
             raise GemdelegateError(
-                "VERIFICATION_REQUIRED",
-                f"redirected to Google unusual-traffic/CAPTCHA page ({url})",
+                "VERIFICATION_REQUIRED", f"redirected to Google unusual-traffic/CAPTCHA page ({url})",
                 "resolve manually in a headed browser, then run `gmd profile resume <name>`",
             )
 
@@ -269,15 +260,12 @@ class PlaywrightBackend(GeminiBackend):
         # 4. DOM stop-condition indicators
         if await self._first_visible(page, self.selectors.verification_indicator, timeout_ms=500) is not None:
             raise GemdelegateError(
-                "VERIFICATION_REQUIRED",
-                "Gemini requested human verification",
+                "VERIFICATION_REQUIRED", "Gemini requested human verification",
                 "resolve manually in a headed browser, then run `gmd profile resume <name>`",
             )
         if await self._first_visible(page, self.selectors.sign_in_indicator, timeout_ms=500) is not None:
             raise GemdelegateError(
-                "LOGIN_REQUIRED",
-                "Gemini session is not logged in",
-                "run `gmd login --profile <name>`",
+                "LOGIN_REQUIRED", "Gemini session is not logged in", "run `gmd login --profile <name>`"
             )
 
     async def _extract_account_emails(self, page: Any) -> list[str]:
@@ -311,7 +299,9 @@ class PlaywrightBackend(GeminiBackend):
         marker = read_identity_marker(profile_dir)
         return verify_account_identity(observed, marker, forbidden_emails_sha256)
 
-    async def _select_model(self, page: Any, model: str) -> None:
+    async def _select_model(
+        self, page: Any, model: str, *, verify_timeout_s: float = 2.0, verify_poll_s: float = 0.05
+    ) -> None:
         btn = await self._first_visible(page, self.selectors.model_picker_button, timeout_ms=5000)
         if btn is None:
             raise GemdelegateError(
@@ -330,17 +320,24 @@ class PlaywrightBackend(GeminiBackend):
                     visible_labels.append(text.splitlines()[0].strip())
                 if target in text.lower():
                     await item.click()
-                    verified_btn = await self._first_visible(
-                        page, self.selectors.model_picker_button, timeout_ms=3000
-                    )
-                    label = (await verified_btn.inner_text()).strip() if verified_btn is not None else ""
-                    if target not in label.lower():
-                        raise GemdelegateError(
-                            "MODEL_NOT_FOUND",
-                            f"model selection verification failed: expected {model!r}, picker shows {label!r}",
-                            "pass a valid --model or omit to use Gemini's default",
+                    deadline, label = time.monotonic() + max(verify_timeout_s, 0.0), ""
+                    while True:
+                        rem_ms = max(50, min(500, int((deadline - time.monotonic()) * 1000)))
+                        verified = await self._first_visible(
+                            page, self.selectors.model_picker_button, timeout_ms=rem_ms
                         )
-                    return
+                        with contextlib.suppress(Exception):
+                            label = (await verified.inner_text()).strip() if verified is not None else ""
+                        if target in label.lower():
+                            return
+                        if time.monotonic() >= deadline:
+                            break
+                        await asyncio.sleep(verify_poll_s)
+                    raise GemdelegateError(
+                        "MODEL_NOT_FOUND",
+                        f"model selection verification failed: expected {model!r}, picker shows {label!r}",
+                        "pass a valid --model or omit to use Gemini's default",
+                    )
         raise GemdelegateError(
             "MODEL_NOT_FOUND",
             f"model {model!r} not found (available: {visible_labels})",
