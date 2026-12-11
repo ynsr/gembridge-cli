@@ -323,6 +323,8 @@ async def ensure_task_mode(
     required: bool = True,
     verify_timeout_s: float = 2.0,
     verify_poll_s: float = 0.1,
+    click_delay_ms: int = 0,
+    sleep_fn: Any = None,
 ) -> bool:
     """Ensure Gemini Web is in Task mode (not Chat mode) before sending a prompt; fail closed when required."""
     import asyncio
@@ -330,6 +332,7 @@ async def ensure_task_mode(
 
     from .errors import GemdelegateError
 
+    _sleep = sleep_fn if sleep_fn is not None else asyncio.sleep
     btn = await first_visible(page, selectors, timeout_ms=15000 if required else 1000)
     if btn is None:
         if required:
@@ -341,6 +344,8 @@ async def ensure_task_mode(
         return False
     if await is_mode_toggle_active(btn):
         return True
+    if click_delay_ms > 0:
+        await _sleep(click_delay_ms / 1000.0)
     try:
         try:
             await btn.click(timeout=2000)

@@ -487,3 +487,218 @@ def test_select_model_dismisses_upgrade_dialog_and_falls_back():
     assert opt_hydro2.clicked is False
     assert exc_info.value.code == "GATE_MISMATCH"
     assert exc_info.value.exit_code == EXIT_GATE_MISMATCH == 13
+
+
+def test_limits_config_ui_click_and_type_delay_defaults_and_validation():
+    from pydantic import ValidationError
+
+    from gemdelegate.config import LimitsConfig
+
+    lim = LimitsConfig()
+    assert lim.ui_click_delay_ms == 2500
+    assert lim.type_delay_ms == 45
+    with pytest.raises(ValidationError):
+        LimitsConfig(ui_click_delay_ms=-1)
+    with pytest.raises(ValidationError):
+        LimitsConfig(type_delay_ms=-1)
+
+
+def test_ensure_task_mode_sleeps_before_click_and_skips_when_active():
+    sleeps: list[float] = []
+
+    async def _fake_sleep(secs: float) -> None:
+        sleeps.append(secs)
+
+    class _FakeTaskBtn:
+        def __init__(self, active: bool) -> None:
+            self.active = active
+            self.clicked = False
+
+        async def get_attribute(self, name: str) -> str | None:
+            if name == "aria-pressed":
+                return "true" if self.active else "false"
+            return None
+
+        async def click(self, timeout: int = 2000) -> None:
+            self.clicked = True
+            self.active = True
+
+    btn_inactive = _FakeTaskBtn(active=False)
+
+    async def _fv(page: Any, sels: tuple[str, ...], timeout_ms: int = 3000) -> Any:
+        return btn_inactive
+
+    ok = asyncio.run(
+        ensure_task_mode(
+            object(),
+            ("btn",),
+            first_visible=_fv,
+            required=True,
+            click_delay_ms=2500,
+            sleep_fn=_fake_sleep,
+        )
+    )
+    assert ok is True
+    assert btn_inactive.clicked is True
+    assert sleeps == [2.5]
+
+    # Already active -> no click, no sleep
+    sleeps.clear()
+    ok2 = asyncio.run(
+        ensure_task_mode(
+            object(),
+            ("btn",),
+            first_visible=_fv,
+            required=True,
+            click_delay_ms=2500,
+            sleep_fn=_fake_sleep,
+        )
+    )
+    assert ok2 is True
+    assert sleeps == []
+
+
+def test_type_prompt_sequential_and_fallback():
+    events: list[tuple[str, Any]] = []
+
+    class _SeqComposer:
+        async def press_sequentially(self, text: str, *, delay: int = 0) -> None:
+            events.append(("seq", (text, delay)))
+
+        async def press(self, key: str) -> None:
+            events.append(("press", key))
+
+        async def fill(self, text: str) -> None:
+            events.append(("fill", text))
+
+    class _FillOnlyComposer:
+        async def fill(self, text: str) -> None:
+            events.append(("fill", text))
+
+    be = PlaywrightBackend(type_delay_ms=45)
+    asyncio.run(be._type_prompt(_SeqComposer(), "line1\r\nline2\nline3"))
+    assert events == [
+        ("seq", ("line1", 45)),
+        ("press", "Shift+Enter"),
+        ("seq", ("line2", 45)),
+        ("press", "Shift+Enter"),
+        ("seq", ("line3", 45)),
+    ]
+
+    events.clear()
+    asyncio.run(be._type_prompt(_FillOnlyComposer(), "hello"))
+    assert events == [("fill", "hello")]
+
+    events.clear()
+    be_zero = PlaywrightBackend(type_delay_ms=0)
+    asyncio.run(be_zero._type_prompt(_SeqComposer(), "fast"))
+    assert events == [("fill", "fast")]
+
+
+def test_select_model_sleeps_before_clicks_and_upgrade_dismiss():
+    sleeps: list[float] = []
+
+    async def _fake_sleep(secs: float) -> None:
+        sleeps.append(secs)
+
+    be = PlaywrightBackend(ui_click_delay_ms=2500, sleep_fn=_fake_sleep)
+
+    class _FakeDismissBtn:
+        def __init__(self, state: dict[str, Any]) -> None:
+            self._state = state
+
+        async def is_visible(self) -> bool:
+            return bool(self._state["dialog_visible"])
+
+        async def click(self) -> None:
+            self._state["dialog_visible"] = False
+
+    class _FakeDialog:
+        def __init__(self, state: dict[str, Any]) -> None:
+            self._state = state
+            self.not_now = _FakeDismissBtn(state)
+
+        async def is_visible(self) -> bool:
+            return bool(self._state["dialog_visible"])
+
+        async def inner_text(self) -> str:
+            return "Unlock 4 Neon\nUpgrade\nNot now"
+
+        def locator(self, sel: str) -> Any:
+            return _FakeList([self.not_now]) if "Not now" in sel else _FakeList([])
+
+    class _FakeList:
+        def __init__(self, items: list[Any]) -> None:
+            self._items = items
+
+        async def count(self) -> int:
+            return len(self._items)
+
+        def nth(self, idx: int) -> Any:
+            return self._items[idx]
+
+    class _FakeBtn:
+        def __init__(self, state: dict[str, Any]) -> None:
+            self._state = state
+
+        async def click(self) -> None:
+            return None
+
+        async def inner_text(self) -> str:
+            return str(self._state["picker_label"])
+
+        async def get_attribute(self, name: str) -> str | None:
+            return None
+
+    class _FakeOption:
+        def __init__(self, text: str, state: dict[str, Any], *, upgrade: bool = False) -> None:
+            self._text = text
+            self._state = state
+            self._upgrade = upgrade
+
+        async def is_visible(self) -> bool:
+            return True
+
+        async def inner_text(self) -> str:
+            return self._text
+
+        async def get_attribute(self, name: str) -> str | None:
+            return None
+
+        async def click(self) -> None:
+            if self._upgrade:
+                self._state["dialog_visible"] = True
+            else:
+                self._state["picker_label"] = "Hydrogen"
+
+    class _FakePage:
+        def __init__(self, state: dict[str, Any], opts: list[_FakeOption]) -> None:
+            self.btn = _FakeBtn(state)
+            self.opts = opts
+            self.dialog = _FakeDialog(state)
+
+        def locator(self, sel: str) -> _FakeList:
+            if sel == be.selectors.model_option[0]:
+                return _FakeList(self.opts)
+            if sel == "mat-dialog-container":
+                return _FakeList([self.dialog])
+            return _FakeList([])
+
+    async def _first_vis(page: Any, selectors: tuple[str, ...], timeout_ms: int = 3000) -> Any:
+        if selectors == be.selectors.model_picker_button:
+            return page.btn
+        return page.opts[0] if page.opts else None
+
+    be._first_visible = _first_vis  # type: ignore[method-assign]
+
+    state: dict[str, Any] = {"picker_label": "Hydrogen", "dialog_visible": False}
+    page = _FakePage(
+        state,
+        [
+            _FakeOption("Everyday help\n4 Hydrogen", state),
+            _FakeOption("Deeper analysis\n4 Neon", state, upgrade=True),
+        ],
+    )
+    asyncio.run(be._select_model(page, "Neon, Hydrogen", verify_timeout_s=0.1, verify_poll_s=0.005))
+    # 5 clicks: open picker (1), click Neon (2), click Not now (3), open picker (4), click Hydrogen (5)
+    assert sleeps == [2.5, 2.5, 2.5, 2.5, 2.5]

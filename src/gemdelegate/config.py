@@ -103,6 +103,15 @@ class LimitsConfig(pydantic.BaseModel):
     poll_interval_ms: int = 150
     settle_ms: int = 2500
     login_timeout_s: int = 600
+    ui_click_delay_ms: int = 2500
+    type_delay_ms: int = 45
+
+    @pydantic.field_validator("ui_click_delay_ms", "type_delay_ms")
+    @classmethod
+    def _non_negative_ui_delays(cls, v: int) -> int:
+        if v < 0:
+            raise ValueError("UI delay must be >= 0")
+        return v
 
 
 class McpConfig(pydantic.BaseModel):

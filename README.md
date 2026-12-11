@@ -50,6 +50,7 @@ Config lives at `GEMDELEGATE_CONFIG_DIR/config.toml` (defaults to platformdirs u
 - `[proxy]` — Proxy URL (`socks5://...`), `timezone`, `timezone_mode`, `expected_country` (2-letter ISO code), `geoip_urls`.
 - `[browser]` — `headed_default = true`, `keep_alive = true`, `webrtc_js_patch = false`.
 - `[pacing]` — Deterministic fixed spacing: `min_delay_s = 5.0`, `daily_cap = 50`, `model_cooldown_s = 0.0`, `wait_for_delay = true` (no random jitter).
+- `[limits]` — `timeout_s = 300`, `lock_wait_s = 180`, `poll_interval_ms = 150`, `settle_ms = 2500`, `login_timeout_s = 600`, `ui_click_delay_ms = 2500`, `type_delay_ms = 45`.
 - `[mcp]` — `enabled = true`, `app_mention = "@Gembridge"`, `gembridge_health_url = "http://127.0.0.1:8787/health"`, `task_ttl_s = 600`, `max_prompt_bytes = 44000`, `nudge_enabled = true`, `nudge_wait_s = 30.0`, `acceptance_timeout_s = 120.0`, `acceptance_retries = 1`, `tunnel_url = ""`, `[mcp.workspace_roots]` (`"" = "~/projects"`, `"@dev" = "~/dev"`).
 - `[approvals]` — `default_mode = "always_allow"`, `allowed_apps = ["Gembridge"]`, `max_auto_approvals_per_ask = 25`, `max_same_tool_always_repeats = 2`, `click_delay_ms = 2500`, `manual_timeout_s = 120.0`, `[approvals.per_tool]`.
 

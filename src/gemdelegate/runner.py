@@ -374,7 +374,11 @@ def execute_ask(
             if saved.mentioned_app and saved.mentioned_app.strip().lower() == expected_mention.lower():
                 include_mention = False
 
-        be = backend or PlaywrightBackend(cfg.selectors)
+        be = backend or PlaywrightBackend(
+            cfg.selectors,
+            ui_click_delay_ms=cfg.limits.ui_click_delay_ms,
+            type_delay_ms=cfg.limits.type_delay_ms,
+        )
         tracker = ApprovalTracker(cfg.approvals, cli_override=approval_mode)
         turn_ctx = _TurnContext(
             cfg=cfg,

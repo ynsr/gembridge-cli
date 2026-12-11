@@ -8,7 +8,7 @@ import re
 import sys
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any, NamedTuple
 from urllib.parse import urlparse
@@ -180,8 +180,33 @@ class FakeBackend(GeminiBackend):
 class PlaywrightBackend(GeminiBackend):
     """Real Playwright Chromium backend with CDP multi-tab sharing and hardening."""
 
-    def __init__(self, selector_overrides: SelectorsConfig | None = None) -> None:
+    def __init__(
+        self,
+        selector_overrides: SelectorsConfig | None = None,
+        *,
+        ui_click_delay_ms: int = 0,
+        type_delay_ms: int = 0,
+        sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
         self.selectors: SelectorSet = build_selectors(selector_overrides)
+        self.ui_click_delay_ms = max(0, int(ui_click_delay_ms))
+        self.type_delay_ms = max(0, int(type_delay_ms))
+        self._sleep_fn = sleep_fn
+
+    async def _pause_before_click(self) -> None:
+        if self.ui_click_delay_ms > 0:
+            await self._sleep_fn(self.ui_click_delay_ms / 1000.0)
+
+    async def _type_prompt(self, composer: Any, text: str) -> None:
+        if self.type_delay_ms > 0 and hasattr(composer, "press_sequentially"):
+            lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+            for idx, line in enumerate(lines):
+                if line:
+                    await composer.press_sequentially(line, delay=self.type_delay_ms)
+                if idx < len(lines) - 1:
+                    await composer.press("Shift+Enter")
+            return
+        await composer.fill(text)
 
     def close_profile_browser(self, profile_dir: Path) -> None:
         _close_profile_browser(profile_dir)
@@ -348,6 +373,7 @@ class PlaywrightBackend(GeminiBackend):
                                 btn = btns.nth(j)
                                 if hasattr(btn, "is_visible") and not await btn.is_visible():
                                     continue
+                                await self._pause_before_click()
                                 await btn.click()
                                 clicked = True
                                 break
@@ -355,6 +381,7 @@ class PlaywrightBackend(GeminiBackend):
                             break
                     if not clicked and hasattr(page, "keyboard"):
                         with contextlib.suppress(Exception):
+                            await self._pause_before_click()
                             await page.keyboard.press("Escape")
                     return True
         return False
@@ -372,6 +399,7 @@ class PlaywrightBackend(GeminiBackend):
                 raise GemdelegateError(
                     "GATE_MISMATCH", "could not locate Gemini model picker", "check selectors config"
                 )
+            await self._pause_before_click()
             await btn.click()
             await self._first_visible(page, self.selectors.model_option, timeout_ms=3000)
             collected: list[tuple[Any, str, str, bool]] = []
@@ -406,6 +434,7 @@ class PlaywrightBackend(GeminiBackend):
                     "pass a valid --model/--web-model or omit to use Gemini's default",
                 )
             chosen_item, chosen_short, chosen_full, _ = collected[matched_idx]
+            await self._pause_before_click()
             await chosen_item.click()
             deadline, label = time.monotonic() + max(verify_timeout_s, 0.0), ""
             upgraded_gated = False
@@ -513,6 +542,8 @@ class PlaywrightBackend(GeminiBackend):
                     self.selectors.task_mode_button,
                     first_visible=self._first_visible,
                     required=chat_url is None and not is_continuation,
+                    click_delay_ms=self.ui_click_delay_ms,
+                    sleep_fn=self._sleep_fn,
                 )
                 composer = await self._first_visible(page, self.selectors.composer, timeout_ms=5000) or composer
                 if model is not None:
@@ -520,12 +551,15 @@ class PlaywrightBackend(GeminiBackend):
 
                 before_count, _before_last_fp = await snapshot_responses(page, self.selectors.response_container)
 
+                await self._pause_before_click()
                 await composer.click()
-                await composer.fill(prompt)
+                await self._type_prompt(composer, prompt)
                 send_btn = await self._first_visible(page, self.selectors.send_button, timeout_ms=3000)
                 if send_btn is not None:
+                    await self._pause_before_click()
                     await send_btn.click()
                 else:
+                    await self._pause_before_click()
                     await composer.press("Enter")
 
                 deadline = time.monotonic() + timeout_s
@@ -576,14 +610,17 @@ class PlaywrightBackend(GeminiBackend):
                                         response=pre_nudge_reply.strip(), model=model, chat_url=page.url
                                     )
                                 before_count, _ = await snapshot_responses(page, self.selectors.response_container)
+                                await self._pause_before_click()
                                 await nudge_composer.click()
-                                await nudge_composer.fill(nudge_prompt)
+                                await self._type_prompt(nudge_composer, nudge_prompt)
                                 nudge_send = await self._first_visible(
                                     page, self.selectors.send_button, timeout_ms=3000
                                 )
                                 if nudge_send is not None:
+                                    await self._pause_before_click()
                                     await nudge_send.click()
                                 else:
+                                    await self._pause_before_click()
                                     await nudge_composer.press("Enter")
                                 nudged = True
                                 stability.reset()
