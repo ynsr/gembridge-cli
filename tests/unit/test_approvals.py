@@ -233,19 +233,56 @@ def test_parse_card_from_fixtures_and_variants():
     assert wants.tool_name == "gmd__report_task_done"
     assert wants.buttons == ("Allow once", "Always allow")
 
-    # Spoof attempt: foreign app mentions Gembridge in body -> still parses ForeignApp first
+    # Spoof attempts: foreign app mentions Gembridge in body/arguments -> fail closed
+    tracker = ApprovalTracker(ApprovalsConfig())
     spoof = parse_card_from_text_and_buttons(
         "Allow EvilApp to access Gembridge",
         ["Always allow"],
         ["Gembridge"],
     )
-    assert spoof.app_name == "Gembridge" or spoof.app_name == "EvilApp"
+    assert spoof.app_name != "Gembridge"
+    assert spoof.app_name == "EvilApp"
+    assert tracker.evaluate(spoof).action == "halt"
+
     spoof2 = parse_card_from_text_and_buttons(
         "Allow EvilApp to run gmd__get_pending_task on Gembridge",
         ["Always allow"],
         ["Gembridge"],
     )
     assert spoof2.app_name == "EvilApp"
+    assert tracker.evaluate(spoof2).action == "halt"
+
+    spoof3 = parse_card_from_text_and_buttons(
+        "CalendarApp: delete 'Gembridge sync'",
+        ["Always allow"],
+        ["Gembridge"],
+    )
+    assert spoof3.app_name != "Gembridge"
+    assert spoof3.app_name == "CalendarApp"
+    assert tracker.evaluate(spoof3).action == "halt"
+
+    spoof4 = parse_card_from_text_and_buttons(
+        "Execute task\nAccess Gembridge data",
+        ["Always allow"],
+        ["Gembridge"],
+    )
+    assert spoof4.app_name == ""
+    assert tracker.evaluate(spoof4).action == "halt"
+
+    spoof5 = parse_card_from_text_and_buttons(
+        "Gembridge-Evil\nRun tool",
+        ["Always allow"],
+        ["Gembridge"],
+    )
+    assert spoof5.app_name == ""
+    assert tracker.evaluate(spoof5).action == "halt"
+
+    clean_header = parse_card_from_text_and_buttons(
+        "Gembridge (MCP)\nTool: gmd__get_pending_task",
+        ["Always allow"],
+        ["Gembridge"],
+    )
+    assert clean_header.app_name == "Gembridge"
 
 
 # ---------------------------------------------------------------------------
@@ -278,11 +315,20 @@ def test_tracker_default_always_allow_and_per_tool_and_cli_overrides():
     assert d3.action == "wait_manual"
     assert d3.target_button is None
 
-    # Fallback "Allow" button without "Always" when "Allow once" is absent
+    # Fallback "Allow" button without "Always" when "Allow once" is absent, ignoring negative labels
     card_alt = CardInfo("Gembridge", "gmd__report_task_done", ("Deny", "Allow", "Always allow"))
     d4 = tracker.evaluate(card_alt)
     assert d4.action == "click_once"
     assert d4.target_button == "Allow"
+
+    card_neg = CardInfo("Gembridge", "gmd__report_task_done", ("Allow", "Don't allow"))
+    d_neg = tracker.evaluate(card_neg)
+    assert d_neg.action == "click_once"
+    assert d_neg.target_button == "Allow"
+
+    for neg_label in ("Don't allow", "Do not allow", "Disallow", "Not allow", "Never allow"):
+        card_only_neg = CardInfo("Gembridge", "gmd__report_task_done", (neg_label,))
+        assert tracker.evaluate(card_only_neg).action == "halt"
 
     # CLI override wins over per_tool and default_mode
     cli_tracker = ApprovalTracker(cfg, cli_override="allow_once")
@@ -442,7 +488,10 @@ def test_handle_approval_card_manual_waits_and_times_out(tmp_path, monkeypatch):
     assert polls == 2
     assert page.clicks == []
 
-    # Case 2: card never disappears -> times out with UNRECOGNIZED_CARD (exit 5)
+    # Case 2: card never disappears -> times out with UNRECOGNIZED_CARD (exit 5) + halt audit entry
+    audit_file = tmp_path / "state" / "approvals_audit.jsonl"
+    if audit_file.exists():
+        audit_file.unlink()
     stuck_page = _CardFixturePage(_load_fixture("gemini_approval_card_gembridge.html"))
     timeout_tracker = ApprovalTracker(ApprovalsConfig(default_mode="manual", manual_timeout_s=0.02))
     with pytest.raises(GemdelegateError) as exc_info:
@@ -452,12 +501,19 @@ def test_handle_approval_card_manual_waits_and_times_out(tmp_path, monkeypatch):
                 build_selectors().approval_card,
                 timeout_tracker,
                 profile="work",
+                task_id="t-timeout",
                 poll_interval_ms=10,
             )
         )
     assert exc_info.value.code == "UNRECOGNIZED_CARD"
     assert exc_info.value.exit_code == EXIT_NEEDS_HUMAN
     assert "timed out" in exc_info.value.message
+    audit_records = [json.loads(ln) for ln in audit_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(audit_records) == 2
+    assert audit_records[0]["action"] == "wait_manual"
+    assert audit_records[1]["action"] == "halt"
+    assert audit_records[1]["reason"] == "manual approval timed out"
+    assert audit_records[1]["task_id"] == "t-timeout"
 
 
 # ---------------------------------------------------------------------------

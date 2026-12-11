@@ -22,17 +22,22 @@ ApprovalAction = Literal["click_always", "click_once", "wait_manual", "halt"]
 
 _APP_LABEL_RE = re.compile(r"(?im)^[ \t]*app[ \t]*:[ \t]*([A-Za-z0-9_.-]+(?:[ \t]+[A-Za-z0-9_.-]+)?)[ \t]*$")
 _ALLOW_APP_RE = re.compile(
-    r"(?i)\ballow[ \t]+([A-Za-z0-9_.-]+(?:[ \t]+[A-Za-z0-9_.-]+)?)[ \t]+to[ \t]+(?:run|use|call|execute)\b"
+    r"(?im)^[ \t]*allow[ \t]+([A-Za-z0-9_.-]+(?:[ \t]+(?!to\b)[A-Za-z0-9_.-]+)?)[ \t]+to[ \t]+[A-Za-z][A-Za-z0-9_-]*\b"
 )
 _WANTS_APP_RE = re.compile(
-    r"(?i)\b([A-Za-z0-9_.-]+)[ \t]+wants[ \t]+to[ \t]+(?:run|use|call|execute)\b"
+    r"(?im)^[ \t]*([A-Za-z0-9_.-]+(?:[ \t]+(?!wants\b)[A-Za-z0-9_.-]+)?)"
+    r"[ \t]+wants[ \t]+to[ \t]+[A-Za-z][A-Za-z0-9_-]*\b"
 )
+_HEADER_COLON_RE = re.compile(r"^[ \t]*([A-Za-z0-9_.-]+(?:[ \t]+[A-Za-z0-9_.-]+)?)[ \t]*:")
 
 _TOOL_LABEL_RE = re.compile(r"(?im)^\s*tool\s*:\s*([A-Za-z0-9_.:/-]+)")
 _VERB_TOOL_RE = re.compile(
     r"(?i)\b(?:to|wants\s+to)\s+(?:run|use|call|execute)\s+(?:tool\s+)?[`'\"]?([A-Za-z0-9_.:/-]+)[`'\"]?"
 )
 _MCP_TOOL_RE = re.compile(r"\b([A-Za-z0-9_-]+__[A-Za-z0-9_-]+)\b")
+
+_ALLOW_WORD_RE = re.compile(r"\ballow\b", re.IGNORECASE)
+_NEGATIVE_ALLOW_RE = re.compile(r"(?i)\b(?:don['’]?t|do\s+not|disallow|not\s+allow|never)\b")
 
 
 class CardInfo(NamedTuple):
@@ -59,16 +64,29 @@ def parse_card_from_text_and_buttons(
     """Extract normalized app_name, tool_name, and button labels from approval card DOM text."""
     buttons = tuple(lbl for raw in button_labels if (lbl := _normalize_space(raw)))
 
+    lines = [ln.strip() for ln in card_text.splitlines() if ln.strip()]
+    first_line = lines[0] if lines else ""
+
     app_name = ""
     for pattern in (_APP_LABEL_RE, _ALLOW_APP_RE, _WANTS_APP_RE):
         match = pattern.search(card_text)
         if match:
             app_name = _normalize_space(match.group(1))
             break
-    if not app_name:
-        for known in known_apps:
+    if not app_name and first_line:
+        colon_match = _HEADER_COLON_RE.match(first_line)
+        if colon_match:
+            candidate_hdr = _normalize_space(colon_match.group(1))
+            if candidate_hdr.lower() not in {"app", "tool"}:
+                app_name = candidate_hdr
+    if not app_name and first_line:
+        for known in sorted(known_apps, key=lambda s: len(s.strip()), reverse=True):
             candidate = known.strip()
-            if candidate and re.search(rf"\b{re.escape(candidate)}\b", card_text, re.IGNORECASE):
+            if candidate and re.match(
+                rf"^{re.escape(candidate)}(?=$|\s|[,:;(\[])",
+                first_line,
+                re.IGNORECASE,
+            ):
                 app_name = candidate
                 break
 
@@ -143,9 +161,17 @@ class ApprovalTracker:
             return ApprovalDecision("click_always", matches[0], "auto-approved (always_allow)")
 
         # mode == "allow_once"
-        once_matches = [b for b in card.buttons if "allow once" in b.lower()]
+        once_matches = [
+            b
+            for b in card.buttons
+            if "allow once" in b.lower() and not _NEGATIVE_ALLOW_RE.search(b)
+        ]
         matches = once_matches or [
-            b for b in card.buttons if "allow" in b.lower() and "always" not in b.lower()
+            b
+            for b in card.buttons
+            if _ALLOW_WORD_RE.search(b)
+            and "always" not in b.lower()
+            and not _NEGATIVE_ALLOW_RE.search(b)
         ]
         if len(matches) != 1:
             reason = (
@@ -255,6 +281,12 @@ async def handle_approval_card(
                 return True
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                tracker.log_audit(
+                    profile,
+                    task_id,
+                    card,
+                    ApprovalDecision("halt", None, "manual approval timed out"),
+                )
                 raise GemdelegateError(
                     "UNRECOGNIZED_CARD",
                     f"manual approval timed out after {tracker.cfg.manual_timeout_s}s",
