@@ -78,11 +78,11 @@ class ProfileConfig(pydantic.BaseModel):
     default_model: str | None = None
     proxy: str | None = None
     timezone: str | None = None
-    max_concurrency: int = 3
+    max_concurrency: int = 1
     enabled: bool = True
     user_data_dir: str = ""
     browser_binary: str = ""
-    password_store: PasswordStore = "basic"
+    password_store: PasswordStore = "auto"
     extra_args: list[str] = []
 
     @pydantic.field_validator("max_concurrency")
@@ -96,6 +96,8 @@ class ProfileConfig(pydantic.BaseModel):
 class Config(pydantic.BaseModel):
     model_config = {"extra": "forbid"}
     default_profile: str = ""
+    forbidden_emails_sha256: list[str] = []
+    rotation_warn_window_s: int = 900
     proxy: ProxyConfig = ProxyConfig()
     limits: LimitsConfig = LimitsConfig()
     selectors: SelectorsConfig = SelectorsConfig()
@@ -128,11 +130,41 @@ def validate_profile_name(name: str) -> str:
     return name
 
 
+_SYSTEM_BROWSER_DIR_PREFIXES = (
+    ".config/google-chrome",
+    ".config/chromium",
+    ".config/BraveSoftware",
+    ".cache/google-chrome",
+    ".cache/chromium",
+    ".cache/BraveSoftware",
+)
+
+
+def _validate_profile_dir_path(resolved: Path) -> Path:
+    home = Path.home().resolve()
+    for rel in _SYSTEM_BROWSER_DIR_PREFIXES:
+        denied = (home / rel).resolve()
+        if resolved == denied or denied in resolved.parents:
+            raise GemdelegateError(
+                "CONFIG_ERROR",
+                f"refusing to use system browser directory as profile dir: {resolved}",
+                "profiles must live under the gemdelegate data directory",
+            )
+    allowed_root = (data_dir() / "profiles").resolve()
+    if resolved != allowed_root and allowed_root not in resolved.parents:
+        raise GemdelegateError(
+            "CONFIG_ERROR",
+            f"profile user_data_dir {resolved} must be inside {allowed_root}",
+            "leave user_data_dir empty to use the managed gemdelegate profile directory",
+        )
+    return resolved
+
+
 def resolve_profile_dir(name: str, profile: ProfileConfig) -> Path:
     validate_profile_name(name)
     if profile.user_data_dir:
-        return Path(profile.user_data_dir).expanduser().resolve()
-    return (data_dir() / "profiles" / name).resolve()
+        return _validate_profile_dir_path(Path(profile.user_data_dir).expanduser().resolve())
+    return _validate_profile_dir_path((data_dir() / "profiles" / name).resolve())
 
 
 def load_config(path: Path | None = None) -> Config:
@@ -175,16 +207,15 @@ def add_profile(
     default_model: str | None = None,
     proxy: str | None = None,
     timezone: str | None = None,
-    max_concurrency: int = 3,
+    max_concurrency: int = 1,
     user_data_dir_override: str = "",
     browser_binary: str = "",
-    password_store: PasswordStore = "basic",
+    password_store: PasswordStore = "auto",
     set_default: bool = False,
-    overwrite: bool = False,
 ) -> tuple[Config, Path]:
     validate_profile_name(name)
     cfg = load_config()
-    if name in cfg.profiles and not overwrite:
+    if name in cfg.profiles:
         raise GemdelegateError(
             "CONFIG_ERROR",
             f"profile {name!r} already exists",
@@ -235,6 +266,9 @@ def remove_profile(name: str, delete_data: bool = False) -> tuple[Config, Path |
         )
     entry = cfg.profiles.pop(name)
     prof_dir = resolve_profile_dir(name, entry)
+    from .browser_cdp import close_profile_browser
+
+    close_profile_browser(prof_dir)
     if cfg.default_profile == name:
         cfg.default_profile = next(iter(cfg.profiles), "")
     save_config(cfg)

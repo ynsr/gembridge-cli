@@ -14,8 +14,8 @@ All default tests pass offline — Playwright and HTTP are mocked; live tests ar
 
 ## Architecture
 
-1. `cli.py` — Typer root app (`ask`, `login`, `status`, `doctor`, `schema`, `profile`, `completions`) and `main()` console entry with structured stderr error handling and exit codes `0/1/2/3/4`.
-2. `cli_profile.py` — `profile` subcommand group (`add`, `list`, `show`, `use`, `remove` with `--dry-run`/`--yes`).
+1. `cli.py` — Typer root app (`ask`, `login`, `status`, `doctor`, `schema`, `profile`, `completions`) and `main()` console entry with structured stderr error handling and exit codes `0/1/2/3/4/5/6` (`5=NEEDS_HUMAN`, `6=RATE_LIMITED`).
+2. `cli_profile.py` — `profile` subcommand group (`add`, `list`, `show`, `use`, `rotate`, `resume`, `remove` with `--dry-run`/`--yes`).
 3. `cli_catalog.py` & `cli_help.py` — Command metadata catalog, plain-text `full` help, Rich `compact` help, and `--help-json` rendering.
 4. `config.py` — Pydantic v2 config & profile models stored under `GEMDELEGATE_CONFIG_DIR` (or platformdirs default).
 5. `backend.py`, `browser_cdp.py` & `selectors.py` — Standalone Chrome/Chromium/Brave subprocess + Playwright CDP attach (`connect_over_cdp`) and DOM selectors.
@@ -30,6 +30,7 @@ All default tests pass offline — Playwright and HTTP are mocked; live tests ar
 
 - stdout carries data only; logs, prompts, and errors go to stderr.
 - Delete superseded code instead of deprecating; keep every command within the documented exit codes and never accept secrets in CLI flags.
+- **Calling agents MUST NEVER switch profiles on `RATE_LIMITED` (exit 6) or `NEEDS_HUMAN` (exit 5).** Stop and report to the human instead.
 
 ## CLI Help Contract
 

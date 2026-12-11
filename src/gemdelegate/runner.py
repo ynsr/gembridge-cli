@@ -13,12 +13,13 @@ from typing import NamedTuple, TextIO
 import httpx
 
 from .backend import GeminiBackend, PlaywrightBackend
-from .config import Config, ProfileConfig, ProfileType
-from .errors import EXIT_PARTIAL, GemdelegateError
+from .config import Config, ProfileConfig
+from .errors import GemdelegateError
 from .locking import active_slot_count
 from .pool import resolve_and_acquire_profile, resolve_profile_for_status
 from .prompt import prepare_prompt
-from .proxy import resolve_proxy_url, verify_proxy_running
+from .proxy import redact_proxy_url, resolve_proxy_url, verify_proxy_running
+from .safety import HALT_ERROR_CODES, halt_profile
 from .timezone import resolve_expected_timezone, verify_timezone
 
 
@@ -69,7 +70,6 @@ def execute_ask(
     no_prefix: bool = False,
     no_input: bool = False,
     profile_name: str | None = None,
-    profile_type: ProfileType | None = None,
     cli_model: str | None = None,
     chat_url: str | None = None,
     cli_proxy: str | None = None,
@@ -94,7 +94,7 @@ def execute_ask(
         stdin=stdin,
         cwd=cwd,
     )
-    acquired = resolve_and_acquire_profile(cfg, profile_name=profile_name, profile_type=profile_type)
+    acquired = resolve_and_acquire_profile(cfg, profile_name=profile_name)
     be: GeminiBackend | None = None
     try:
         proxy_url = resolve_proxy_url(cli_proxy, acquired.profile, cfg)
@@ -140,16 +140,24 @@ def execute_ask(
                     browser_binary=acquired.profile.browser_binary,
                     extra_args=acquired.profile.extra_args,
                     password_store=acquired.profile.password_store,
+                    forbidden_emails_sha256=cfg.forbidden_emails_sha256,
                     on_delta=delta_cb,
                 )
             )
         except GemdelegateError as exc:
+            if exc.code in HALT_ERROR_CODES:
+                halt_profile(
+                    acquired.profile_dir,
+                    profile=acquired.name,
+                    code=exc.code,
+                    reason=exc.message,
+                    close_browser=True,
+                )
             if emitted_any:
                 raise GemdelegateError(
                     "PARTIAL_RESPONSE",
                     f"{exc.message} (partial stream emitted)",
                     exc.hint,
-                    exit_code=EXIT_PARTIAL,
                 ) from exc
             raise
 
@@ -174,14 +182,13 @@ def execute_status(
     cfg: Config,
     *,
     profile_name: str | None = None,
-    profile_type: ProfileType | None = None,
     cli_proxy: str | None = None,
     cli_timezone: str | None = None,
     refresh_timezone: bool = False,
     backend: GeminiBackend | None = None,
     geoip_transport: httpx.BaseTransport | None = None,
 ) -> StatusResult:
-    name, prof, pdir = resolve_profile_for_status(cfg, profile_name=profile_name, profile_type=profile_type)
+    name, prof, pdir = resolve_profile_for_status(cfg, profile_name=profile_name)
     proxy_url = resolve_proxy_url(cli_proxy, prof, cfg)
     verify_proxy_running(proxy_url, timeout_s=cfg.proxy.connect_timeout_s)
     expected_tz = resolve_expected_timezone(cli_timezone, prof, cfg)
@@ -202,7 +209,7 @@ def execute_status(
     return StatusResult(
         profile=name,
         profile_type=prof.type,
-        proxy_url=proxy_url,
+        proxy_url=redact_proxy_url(proxy_url),
         timezone=tz_res.active_tz,
         detected_timezone=tz_res.detected_tz,
         authenticated=auth,

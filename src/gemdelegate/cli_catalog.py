@@ -28,13 +28,13 @@ def register_cli_help_catalog() -> None:
             ),
             (
                 "Exit codes:",
-                "0=success | 1=error | 2=usage/config | 3=network/proxy/auth | 4=partial.",
+                "0=success | 1=error | 2=usage/config | 3=network/proxy | 4=partial | 5=needs_human | 6=rate_limited.",
             ),
         ),
         group_meta={
             "profile": GroupMeta(
                 "Manage Gemini browser profiles.",
-                "profile add -> profile list -> profile show -> profile use -> profile remove",
+                "profile add -> profile list -> profile show -> profile use/rotate -> profile resume -> profile remove",
             ),
             "completions": GroupMeta(
                 "Generate shell completion scripts.",
@@ -48,7 +48,7 @@ def register_cli_help_catalog() -> None:
                 safety=("mutates-remote",),
                 key_flags=(
                     "--file/-f/--prompt-file, --repo/--repo-path, --profile/-p,"
-                    " --type/--profile-type/--tier, --model/-m, --stream, --output/-o, --json"
+                    " --model/-m, --stream, --output/-o, --json"
                 ),
                 examples=(
                     "gemdelegate ask 'Hello'",
@@ -59,14 +59,14 @@ def register_cli_help_catalog() -> None:
                 summary="Open a headed browser to authenticate a profile.",
                 panel="Core",
                 safety=("mutates-local", "mutates-remote"),
-                key_flags="--profile/-p, --proxy, --timezone, --timeout",
-                examples=("gemdelegate login --profile work",),
+                key_flags="--profile/-p, --expected-email, --proxy, --timezone, --timeout",
+                examples=("gmd login --profile work --expected-email side@example.com",),
             ),
             "status": HelpMeta(
                 summary="Inspect proxy, timezone, auth, and slot status.",
                 panel="Core",
                 safety=("read-only",),
-                key_flags="--profile/-p, --type/--profile-type/--tier, --output/-o, --json",
+                key_flags="--profile/-p, --output/-o, --json",
                 examples=("gemdelegate status --json",),
             ),
             "doctor": HelpMeta(
@@ -104,10 +104,22 @@ def register_cli_help_catalog() -> None:
                 examples=("gemdelegate profile add work --type paid --default",),
             ),
             "profile use": HelpMeta(
-                summary="Set the default profile.",
+                summary="Set the default profile (audited; refuses halted profiles).",
                 safety=("mutates-local",),
                 required="<name>",
-                examples=("gemdelegate profile use work",),
+                examples=("gmd profile use work",),
+            ),
+            "profile rotate": HelpMeta(
+                summary="Manually rotate the default profile (audited; refuses halted profiles).",
+                safety=("mutates-local",),
+                required="<name>",
+                examples=("gmd profile rotate work2",),
+            ),
+            "profile resume": HelpMeta(
+                summary="Clear a profile's .halted.json marker after manual resolution.",
+                safety=("mutates-local",),
+                required="<name>",
+                examples=("gmd profile resume work",),
             ),
             "profile remove": HelpMeta(
                 summary="Remove a profile (--dry-run previews; --yes executes).",

@@ -25,7 +25,6 @@ from .cli_profile import (
     OutputOpt,
     complete_profiles,
     is_no_color,
-    parse_profile_type,
     profile_app,
 )
 from .config import Config, load_config
@@ -44,6 +43,7 @@ from .output import (
 from .pool import resolve_profile_for_status
 from .proxy import resolve_proxy_url, verify_proxy_running
 from .runner import AskResult, StatusResult, execute_ask, execute_status
+from .safety import read_identity_marker
 from .timezone import resolve_expected_timezone, verify_timezone
 
 
@@ -61,8 +61,9 @@ app = typer.Typer(
     pretty_exceptions_enable=False,
     context_settings={"help_option_names": ["-h", "--help"]},
     help=(
-        "CLI bridge to Gemini Web via Playwright with proxy, timezone, and profile pool support.\n\n"
-        "Exit codes: 0 success, 1 error, 2 usage, 3 network/auth, 4 partial."
+        "CLI bridge to Gemini Web via standalone Chrome/Chromium/Brave + loopback CDP.\n\n"
+        "Exit codes: 0 success, 1 error, 2 usage/config, 3 network/proxy, 4 partial, "
+        "5 needs_human, 6 rate_limited."
     ),
 )
 app.add_typer(profile_app, name="profile")
@@ -122,10 +123,6 @@ def ask_cmd(
         str | None,
         typer.Option("--profile", "-p", help="Profile name", autocompletion=complete_profiles),
     ] = None,
-    profile_type: Annotated[
-        str | None,
-        typer.Option("--type", "--profile-type", "--tier", help="Profile type filter (free|paid)"),
-    ] = None,
     model: Annotated[str | None, typer.Option("--model", "-m", help="Gemini model name")] = None,
     chat_url: Annotated[str | None, typer.Option("--chat-url", help="Existing Gemini chat URL")] = None,
     proxy: Annotated[str | None, typer.Option("--proxy", help="Proxy URL override")] = None,
@@ -140,7 +137,6 @@ def ask_cmd(
 ) -> None:
     """Send a prompt to Gemini Web and print the response."""
     cfg = load_config()
-    ptype = parse_profile_type(profile_type)
     fmt = resolve_output_format(output, as_json, stream, sys.stdout.isatty())
     seq = 0
 
@@ -162,7 +158,6 @@ def ask_cmd(
         no_prefix=no_prefix,
         no_input=bool(os.environ.get("GEMDELEGATE_NO_INPUT")),
         profile_name=profile,
-        profile_type=ptype,
         cli_model=model,
         chat_url=chat_url,
         cli_proxy=proxy,
@@ -184,6 +179,9 @@ def login_cmd(
     profile: Annotated[
         str | None, typer.Option("--profile", "-p", help="Profile name", autocompletion=complete_profiles)
     ] = None,
+    expected_email: Annotated[
+        str | None, typer.Option("--expected-email", help="Expected Google side-account email for identity guard")
+    ] = None,
     proxy: Annotated[str | None, typer.Option("--proxy", help="Proxy URL override")] = None,
     timezone: Annotated[str | None, typer.Option("--timezone", help="Expected IANA timezone")] = None,
     refresh_timezone: Annotated[bool, typer.Option("--refresh-timezone", help="Bypass GeoIP timezone cache")] = False,
@@ -194,6 +192,19 @@ def login_cmd(
     """Open a headed browser to sign in to Gemini for a profile."""
     cfg = load_config()
     name, prof, pdir = resolve_profile_for_status(cfg, profile_name=profile)
+    email = expected_email
+    if not email:
+        existing = read_identity_marker(pdir)
+        if existing is not None:
+            email = existing.expected_email
+        elif not os.environ.get("GEMDELEGATE_NO_INPUT") and sys.stdin.isatty():
+            email = typer.prompt(f"Expected Google side-account email for profile '{name}'").strip()
+        else:
+            raise GemdelegateError(
+                "INVALID_INPUT",
+                "expected side-account email is required to record the profile identity marker",
+                f"pass --expected-email <email> to `gmd login --profile {name}`",
+            )
     proxy_url = resolve_proxy_url(proxy, prof, cfg)
     verify_proxy_running(proxy_url, timeout_s=cfg.proxy.connect_timeout_s)
     expected_tz = resolve_expected_timezone(timezone, prof, cfg)
@@ -208,21 +219,18 @@ def login_cmd(
         browser_binary=prof.browser_binary,
         extra_args=prof.extra_args,
         password_store=prof.password_store,
+        expected_email=email,
     )
     if as_json:
-        print(json.dumps({"profile": name, "authenticated": True, "timezone": tz_res.active_tz}))
+        print(json.dumps({"profile": name, "authenticated": True, "timezone": tz_res.active_tz, "identity": email}))
     else:
-        print(f"Authenticated profile '{name}' (timezone={tz_res.active_tz}).")
+        print(f"Authenticated profile '{name}' (timezone={tz_res.active_tz}, identity={email}).")
 
 
 @app.command("status")
 def status_cmd(
     profile: Annotated[
         str | None, typer.Option("--profile", "-p", help="Profile name", autocompletion=complete_profiles)
-    ] = None,
-    profile_type: Annotated[
-        str | None,
-        typer.Option("--type", "--profile-type", "--tier", help="Profile type filter (free|paid)"),
     ] = None,
     proxy: Annotated[str | None, typer.Option("--proxy", help="Proxy URL override")] = None,
     timezone: Annotated[str | None, typer.Option("--timezone", help="Expected IANA timezone")] = None,
@@ -233,11 +241,9 @@ def status_cmd(
 ) -> None:
     """Check proxy, timezone, authentication, and active slots for a profile."""
     cfg = load_config()
-    ptype = parse_profile_type(profile_type)
     res = execute_status(
         cfg,
         profile_name=profile,
-        profile_type=ptype,
         cli_proxy=proxy,
         cli_timezone=timezone,
         refresh_timezone=refresh_timezone,

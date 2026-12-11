@@ -133,8 +133,9 @@ def test_dangling_default_profile_rejected_on_load(monkeypatch, tmp_path):
 
 
 def test_resolve_profile_dir_custom_and_state_dir(monkeypatch, tmp_path):
-    custom_dir = tmp_path / "custom-browser"
+    monkeypatch.setenv("GEMDELEGATE_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
+    custom_dir = tmp_path / "data" / "profiles" / "custom-browser"
     assert state_dir() == tmp_path / "state"
     prof = ProfileConfig(type="free", user_data_dir=str(custom_dir))
     assert resolve_profile_dir("work", prof) == custom_dir.resolve()

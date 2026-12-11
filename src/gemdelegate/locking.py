@@ -13,6 +13,7 @@ import pydantic
 from filelock import FileLock, Timeout
 
 from .errors import GemdelegateError
+from .proxy import redact_proxy_url
 
 
 class BrowserMetadata(pydantic.BaseModel):
@@ -180,7 +181,8 @@ def read_browser_metadata(profile_dir: Path) -> BrowserMetadata | None:
 
 def write_browser_metadata(profile_dir: Path, meta: BrowserMetadata) -> None:
     path = _browser_meta_path(profile_dir)
-    path.write_text(meta.model_dump_json(), encoding="utf-8")
+    sanitized = meta.model_copy(update={"proxy_url": redact_proxy_url(meta.proxy_url)})
+    path.write_text(sanitized.model_dump_json(), encoding="utf-8")
     with contextlib.suppress(OSError):
         os.chmod(path, 0o600)
 

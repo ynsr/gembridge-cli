@@ -44,6 +44,21 @@ def resolve_proxy_url(
     )
 
 
+def redact_proxy_url(url: str) -> str:
+    """Strip userinfo credentials from a proxy URL before logging or persisting."""
+    if not url:
+        return url
+    parsed = urlparse(url)
+    if parsed.username is None and parsed.password is None:
+        return url
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    port = f":{parsed.port}" if parsed.port is not None else ""
+    path = parsed.path or ""
+    return f"{parsed.scheme}://***@{host}{port}{path}"
+
+
 def parse_proxy_url(url: str) -> ParsedProxy:
     if not url or not url.strip():
         raise GemdelegateError("CONFIG_ERROR", "proxy URL cannot be empty", "pass --proxy socks5://localhost:20170")
@@ -53,7 +68,7 @@ def parse_proxy_url(url: str) -> ParsedProxy:
     if scheme not in ALLOWED_SCHEMES:
         raise GemdelegateError(
             "CONFIG_ERROR",
-            f"unsupported proxy scheme {scheme!r} in {url!r}",
+            f"unsupported proxy scheme {scheme!r} in {redact_proxy_url(url)!r}",
             f"use one of: {', '.join(sorted(ALLOWED_SCHEMES))}",
         )
     try:
@@ -61,13 +76,13 @@ def parse_proxy_url(url: str) -> ParsedProxy:
     except ValueError as exc:
         raise GemdelegateError(
             "CONFIG_ERROR",
-            f"invalid port in proxy URL {url!r}: {exc}",
+            f"invalid port in proxy URL {redact_proxy_url(url)!r}: {exc}",
             "example: socks5://localhost:20170",
         ) from exc
     if not parsed.hostname or port is None:
         raise GemdelegateError(
             "CONFIG_ERROR",
-            f"proxy URL {url!r} must include host and port",
+            f"proxy URL {redact_proxy_url(url)!r} must include host and port",
             "example: socks5://localhost:20170",
         )
     return ParsedProxy(url=cleaned, scheme=scheme, host=parsed.hostname, port=port)
@@ -85,14 +100,14 @@ def verify_proxy_running(url: str, timeout_s: float = 3.0) -> ParsedProxy:
                     raise GemdelegateError(
                         "PROXY_UNREACHABLE",
                         f"SOCKS5 proxy {parsed.host}:{parsed.port} rejected handshake ({reply!r})",
-                        f"verify your SOCKS5 proxy at {parsed.url}",
+                        f"verify your SOCKS5 proxy at {redact_proxy_url(parsed.url)}",
                     )
     except GemdelegateError:
         raise
     except OSError as exc:
         raise GemdelegateError(
             "PROXY_UNREACHABLE",
-            f"proxy {parsed.url} is not reachable: {exc}",
+            f"proxy {redact_proxy_url(parsed.url)} is not reachable: {exc}",
             f"start the proxy on {parsed.host}:{parsed.port} or pass --proxy",
         ) from exc
     return parsed

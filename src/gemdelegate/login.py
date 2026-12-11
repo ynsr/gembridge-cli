@@ -8,6 +8,7 @@ from pathlib import Path
 from .backend import GeminiBackend, PlaywrightBackend
 from .errors import GemdelegateError
 from .locking import acquire_all_slots
+from .safety import clear_halt_state, write_identity_marker
 
 
 def run_login(
@@ -20,7 +21,8 @@ def run_login(
     timeout_s: float = 600.0,
     browser_binary: str = "",
     extra_args: list[str] | None = None,
-    password_store: str = "basic",
+    password_store: str = "auto",
+    expected_email: str | None = None,
     backend: GeminiBackend | None = None,
 ) -> bool:
     be = backend or PlaywrightBackend()
@@ -53,8 +55,11 @@ def run_login(
                 raise GemdelegateError(
                     "LOGIN_REQUIRED",
                     f"profile {profile_name!r} is still not authenticated after login",
-                    f"run `gemdelegate login --profile {profile_name}` and sign in before closing the window",
+                    f"run `gmd login --profile {profile_name}` and sign in before closing the window",
                 )
+            if expected_email:
+                write_identity_marker(profile_dir, expected_email, created_via="login")
+            clear_halt_state(profile_dir)
             return True
         finally:
             be.close_profile_browser(profile_dir)

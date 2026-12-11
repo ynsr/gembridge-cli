@@ -43,14 +43,14 @@ def test_main_handles_errors(monkeypatch: pytest.MonkeyPatch, capsys: pytest.Cap
     monkeypatch.delenv("GEMDELEGATE_QUIET", raising=False)
 
     def raise_gemdelegate(*_args: object, **_kwargs: object) -> None:
-        raise GemdelegateError("PROXY_DOWN", "proxy unreachable", "start proxy", exit_code=3)
+        raise GemdelegateError("PROXY_UNREACHABLE", "proxy unreachable", "start proxy")
 
     monkeypatch.setattr(cli, "app", raise_gemdelegate)
     with pytest.raises(SystemExit) as exc:
         cli.main()
     assert exc.value.code == 3
     err_payload = json.loads(capsys.readouterr().err)
-    assert err_payload["error"]["code"] == "PROXY_DOWN"
+    assert err_payload["error"]["code"] == "PROXY_UNREACHABLE"
 
     def raise_usage(*_args: object, **_kwargs: object) -> None:
         raise cli.UsageError("bad flag")
@@ -102,10 +102,10 @@ def test_login_cmd_json_and_text(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     )
     monkeypatch.setattr(cli, "run_login", lambda *_a, **_kw: None)
 
-    res_json = runner.invoke(cli.app, ["login", "--profile", "work", "--json"])
+    res_json = runner.invoke(cli.app, ["login", "--profile", "work", "--expected-email", "side@example.com", "--json"])
     assert res_json.exit_code == 0
     assert json.loads(res_json.stdout)["authenticated"] is True
 
-    res_text = runner.invoke(cli.app, ["login", "--profile", "work"])
+    res_text = runner.invoke(cli.app, ["login", "--profile", "work", "--expected-email", "side@example.com"])
     assert res_text.exit_code == 0
     assert "Authenticated profile 'work'" in res_text.stdout

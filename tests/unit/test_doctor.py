@@ -35,8 +35,10 @@ def _start_socks5_stub() -> tuple[socket.socket, int]:
 
 def test_doctor_reports_missing_when_proxy_down(monkeypatch, tmp_path):
     monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("GEMDELEGATE_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
-    cfg = Config(default_profile="p1", profiles={"p1": ProfileConfig(type="free", user_data_dir=str(tmp_path / "p1"))})
+    pdir = tmp_path / "data" / "profiles" / "p1"
+    cfg = Config(default_profile="p1", profiles={"p1": ProfileConfig(type="free", user_data_dir=str(pdir))})
     cfg.proxy.url = "socks5://127.0.0.1:1"
     ok, checks = run_doctor(cfg, backend=FakeBackend())
     assert ok is False
@@ -45,11 +47,12 @@ def test_doctor_reports_missing_when_proxy_down(monkeypatch, tmp_path):
 
 def test_doctor_reports_ok_when_proxy_tz_and_auth_pass(monkeypatch, tmp_path):
     monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("GEMDELEGATE_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
     fake_chrome = tmp_path / "chrome"
     fake_chrome.write_text("#!/bin/sh\n", encoding="utf-8")
-    pdir = tmp_path / "p1"
-    pdir.mkdir(mode=0o700)
+    pdir = tmp_path / "data" / "profiles" / "p1"
+    pdir.mkdir(parents=True, mode=0o700)
     srv, port = _start_socks5_stub()
     try:
         cfg = Config(
@@ -84,6 +87,7 @@ def test_doctor_fails_on_zero_profiles_bad_perms_and_missing_chromium(monkeypatc
     import gemdelegate.doctor as doctor_mod
 
     monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("GEMDELEGATE_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.setattr(doctor_mod, "_find_playwright_chromium", lambda: "")
     monkeypatch.setattr(doctor_mod, "resolve_browser_binary", lambda configured="", pw="": configured or pw)
@@ -97,7 +101,8 @@ def test_doctor_fails_on_zero_profiles_bad_perms_and_missing_chromium(monkeypatc
     assert any(c["name"] == "chromium" and c["ok"] is False for c in checks_empty)
 
     # Profile dir with 0o755 -> fails read-only check without mutating mode
-    bad_dir = tmp_path / "bad_profile"
+    bad_dir = tmp_path / "data" / "profiles" / "bad_profile"
+    bad_dir.parent.mkdir(parents=True, exist_ok=True)
     bad_dir.mkdir()
     bad_dir.chmod(0o755)
     cfg_bad = Config(

@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import re
+import sys
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NamedTuple
+from urllib.parse import urlparse
 
 from .browser_cdp import (
     BASE_LAUNCH_ARGS as BASE_LAUNCH_ARGS,
@@ -30,7 +33,10 @@ from .browser_cdp import (
 )
 from .config import SelectorsConfig
 from .errors import GemdelegateError
+from .safety import read_identity_marker, verify_account_identity
 from .selectors import SelectorSet, build_selectors
+
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 
 GEMINI_APP_URL = "https://gemini.google.com/app"
 
@@ -64,7 +70,8 @@ class GeminiBackend(ABC):
         self, *, prompt: str, profile_dir: Path, proxy_url: str, timezone: str, model: str | None,
         chat_url: str | None, timeout_s: float, poll_interval_ms: int, settle_ms: int, headed: bool,
         max_concurrency: int, browser_binary: str = "", extra_args: list[str] | None = None,
-        password_store: str = "basic", on_delta: Callable[[str], None] | None = None,
+        password_store: str = "auto", forbidden_emails_sha256: list[str] | None = None,
+        on_delta: Callable[[str], None] | None = None,
     ) -> AskResponse: ...
 
     @abstractmethod
@@ -113,7 +120,8 @@ class FakeBackend(GeminiBackend):
         self, *, prompt: str, profile_dir: Path, proxy_url: str, timezone: str, model: str | None,
         chat_url: str | None, timeout_s: float, poll_interval_ms: int, settle_ms: int, headed: bool,
         max_concurrency: int, browser_binary: str = "", extra_args: list[str] | None = None,
-        password_store: str = "basic", on_delta: Callable[[str], None] | None = None,
+        password_store: str = "auto", forbidden_emails_sha256: list[str] | None = None,
+        on_delta: Callable[[str], None] | None = None,
     ) -> AskResponse:
         self.calls.append({"prompt": prompt, "model": model, "proxy_url": proxy_url, "timezone": timezone})
         if self.fail_before_stream is not None:
@@ -193,19 +201,93 @@ class PlaywrightBackend(GeminiBackend):
         await cdp.send("Emulation.setTimezoneOverride", {"timezoneId": timezone})
         return page
 
-    async def _check_page_state(self, page: Any) -> None:
-        if await self._first_visible(page, self.selectors.verification_indicator, timeout_ms=1000) is not None:
+    async def _check_page_state(self, page: Any, http_statuses: list[tuple[str, int]] | None = None) -> None:
+        # 1. Language-independent HTTP response status checks (429 / 403)
+        for resp_url, status in list(http_statuses or ()):
+            if status == 429:
+                raise GemdelegateError(
+                    "RATE_LIMITED",
+                    f"Gemini returned HTTP 429 ({resp_url})",
+                    "wait for rate limit cooldown; do not switch profiles to bypass limits",
+                )
+            if status == 403 and "gemini.google.com" in resp_url:
+                raise GemdelegateError(
+                    "VERIFICATION_REQUIRED",
+                    f"Gemini returned HTTP 403 ({resp_url})",
+                    "inspect the profile in a headed browser and run `gmd profile resume <name>`",
+                )
+
+        # 2. Language-independent URL redirect checks
+        url = str(getattr(page, "url", "") or "")
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        path = (parsed.path or "").lower()
+        if host == "accounts.google.com" or host.endswith(".accounts.google.com"):
+            raise GemdelegateError(
+                "LOGIN_REQUIRED",
+                f"redirected to Google sign-in ({url})",
+                "run `gmd login --profile <name>`",
+            )
+        if "/sorry/" in path or path == "/sorry":
+            raise GemdelegateError(
+                "VERIFICATION_REQUIRED",
+                f"redirected to Google unusual-traffic/CAPTCHA page ({url})",
+                "resolve manually in a headed browser, then run `gmd profile resume <name>`",
+            )
+
+        # 3. Language-independent html[lang] check (warn if non-English)
+        with contextlib.suppress(Exception):
+            lang = await page.locator("html").first.get_attribute("lang")
+            if lang and not str(lang).lower().startswith("en"):
+                print(
+                    f"warning: Gemini UI language is {lang!r} (non-English); text selectors may be unreliable",
+                    file=sys.stderr,
+                )
+
+        # 4. DOM stop-condition indicators
+        if await self._first_visible(page, self.selectors.verification_indicator, timeout_ms=500) is not None:
             raise GemdelegateError(
                 "VERIFICATION_REQUIRED",
                 "Gemini requested human verification",
-                "run `gemdelegate login --profile <name>` to complete verification in a visible browser",
+                "resolve manually in a headed browser, then run `gmd profile resume <name>`",
             )
-        if await self._first_visible(page, self.selectors.sign_in_indicator, timeout_ms=1000) is not None:
+        if await self._first_visible(page, self.selectors.sign_in_indicator, timeout_ms=500) is not None:
             raise GemdelegateError(
                 "LOGIN_REQUIRED",
                 "Gemini session is not logged in",
-                "run `gemdelegate login --profile <name>`",
+                "run `gmd login --profile <name>`",
             )
+
+    async def _extract_account_emails(self, page: Any) -> list[str]:
+        """Extract signed-in Google account email(s) using language-independent DOM signals."""
+        found: set[str] = set()
+        selectors = (
+            'a[href*="accounts.google.com"]',
+            'button[aria-label*="@"]',
+            "[data-email]",
+        )
+        for sel in selectors:
+            with contextlib.suppress(Exception):
+                loc = page.locator(sel)
+                count = await loc.count()
+                for i in range(min(count, 10)):
+                    el = loc.nth(i)
+                    for attr in ("data-email", "aria-label", "title"):
+                        val = await el.get_attribute(attr)
+                        if val:
+                            for match in _EMAIL_RE.findall(str(val)):
+                                found.add(match.lower())
+        return sorted(found)
+
+    async def _verify_page_identity(
+        self,
+        page: Any,
+        profile_dir: Path,
+        forbidden_emails_sha256: list[str] | None = None,
+    ) -> str:
+        observed = await self._extract_account_emails(page)
+        marker = read_identity_marker(profile_dir)
+        return verify_account_identity(observed, marker, forbidden_emails_sha256)
 
     async def _select_model(self, page: Any, model: str) -> None:
         btn = await self._first_visible(page, self.selectors.model_picker_button, timeout_ms=5000)
@@ -237,11 +319,13 @@ class PlaywrightBackend(GeminiBackend):
         self, *, prompt: str, profile_dir: Path, proxy_url: str, timezone: str, model: str | None,
         chat_url: str | None, timeout_s: float, poll_interval_ms: int, settle_ms: int, headed: bool,
         max_concurrency: int, browser_binary: str = "", extra_args: list[str] | None = None,
-        password_store: str = "basic", on_delta: Callable[[str], None] | None = None,
+        password_store: str = "auto", forbidden_emails_sha256: list[str] | None = None,
+        on_delta: Callable[[str], None] | None = None,
     ) -> AskResponse:
         from playwright.async_api import async_playwright
 
         page = None
+        http_statuses: list[tuple[str, int]] = []
         async with async_playwright() as p:
             exe = resolve_browser_binary(browser_binary, p.chromium.executable_path)
             meta = ensure_cdp_browser(
@@ -257,14 +341,23 @@ class PlaywrightBackend(GeminiBackend):
             browser = await p.chromium.connect_over_cdp(meta.ws_url)
             try:
                 page = await self._prepare_page(browser, timezone)
+                if hasattr(page, "on"):
+                    def _on_response(resp: Any) -> None:
+                        status = getattr(resp, "status", 0)
+                        if status in (403, 429):
+                            http_statuses.append((str(getattr(resp, "url", "")), int(status)))
+
+                    page.on("response", _on_response)
+
                 await page.goto(chat_url or GEMINI_APP_URL, wait_until="domcontentloaded", timeout=30000)
-                await self._check_page_state(page)
+                await self._check_page_state(page, http_statuses)
+                await self._verify_page_identity(page, profile_dir, forbidden_emails_sha256)
 
                 composer = await self._first_visible(page, self.selectors.composer, timeout_ms=10000)
                 if composer is None:
-                    await self._check_page_state(page)
+                    await self._check_page_state(page, http_statuses)
                     raise GemdelegateError(
-                        "UI_SELECTOR_FAILED", "prompt composer not found", "verify session with `gemdelegate status`"
+                        "UI_SELECTOR_FAILED", "prompt composer not found", "verify session with `gmd status`"
                     )
 
                 if model is not None:
@@ -288,6 +381,7 @@ class PlaywrightBackend(GeminiBackend):
                 saw_response = False
 
                 while time.monotonic() < deadline:
+                    await self._check_page_state(page, http_statuses)
                     current_text = ""
                     for sel in self.selectors.response_container:
                         loc = page.locator(sel)

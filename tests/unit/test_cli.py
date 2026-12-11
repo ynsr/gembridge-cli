@@ -41,7 +41,10 @@ def test_profile_crud_and_csv_header(monkeypatch, tmp_path):
     # Empty profile list in CSV still emits header row
     res_csv = runner.invoke(app, ["profile", "list", "-o", "csv"])
     assert res_csv.exit_code == 0
-    assert res_csv.stdout.splitlines()[0] == "name,type,default_model,max_concurrency,enabled,user_data_dir,imported"
+    assert (
+        res_csv.stdout.splitlines()[0]
+        == "name,type,default_model,max_concurrency,enabled,browser_binary,identity,halted,imported,user_data_dir"
+    )
 
     # Add, show, use, dry-run remove, remove
     res_add = runner.invoke(app, ["profile", "add", "work", "--type", "paid", "--default", "--json"])
@@ -103,8 +106,8 @@ def test_ask_command_and_spec_aliases(monkeypatch, tmp_path):
             str(prompt_file),
             "--repo-path",
             str(tmp_path),
-            "--profile-type",
-            "paid",
+            "--profile",
+            "work",
             "--json",
         ],
     )
@@ -113,11 +116,7 @@ def test_ask_command_and_spec_aliases(monkeypatch, tmp_path):
     assert payload["response"] == "hello world"
     assert captured["prompt_file"] == prompt_file
     assert captured["repo_path"] == tmp_path
-    assert captured["profile_type"] == "paid"
-
-    res_tier = runner.invoke(app, ["ask", "hello", "--tier", "free", "-o", "json"])
-    assert res_tier.exit_code == 0
-    assert captured["profile_type"] == "free"
+    assert captured["profile_name"] == "work"
 
 
 def test_status_and_doctor_commands(monkeypatch, tmp_path):
@@ -141,10 +140,10 @@ def test_status_and_doctor_commands(monkeypatch, tmp_path):
         )
 
     monkeypatch.setattr(cli_mod, "execute_status", _fake_status)
-    res_status = runner.invoke(app, ["status", "--tier", "paid", "-o", "json"])
+    res_status = runner.invoke(app, ["status", "--profile", "work", "-o", "json"])
     assert res_status.exit_code == 0
     assert json.loads(res_status.stdout)["profile"] == "work"
-    assert seen["profile_type"] == "paid"
+    assert seen["profile_name"] == "work"
 
     monkeypatch.setattr(
         cli_mod,
@@ -181,6 +180,7 @@ def test_profile_add_spec_aliases(monkeypatch, tmp_path):
 
 def test_import_brave_removed_and_profile_list_flags_legacy_imported(monkeypatch, tmp_path):
     from gemdelegate.config import add_profile
+    from gemdelegate.safety import write_identity_marker
 
     monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(tmp_path / "cfg"))
     monkeypatch.setenv("GEMDELEGATE_DATA_DIR", str(tmp_path / "data"))
@@ -188,16 +188,14 @@ def test_import_brave_removed_and_profile_list_flags_legacy_imported(monkeypatch
     res_removed = runner.invoke(app, ["profile", "import-brave", "--list"])
     assert res_removed.exit_code != 0
 
-    add_profile("fresh", "paid")
-    add_profile(
-        "legacy-brave",
-        "paid",
-        browser_binary="/usr/bin/brave-browser",
-        password_store="auto",
-    )
+    _, fresh_dir = add_profile("fresh", "paid")
+    write_identity_marker(fresh_dir, "side@example.com", created_via="login")
+    add_profile("legacy-brave", "paid", browser_binary="/usr/bin/brave-browser")
 
     res_list = runner.invoke(app, ["profile", "list", "--json"])
     assert res_list.exit_code == 0
     rows = {row["name"]: row for row in json.loads(res_list.stdout)}
     assert rows["fresh"]["imported"] is False
+    assert rows["fresh"]["identity"] == "side@example.com"
     assert rows["legacy-brave"]["imported"] is True
+    assert rows["legacy-brave"]["browser_binary"] == "/usr/bin/brave-browser"

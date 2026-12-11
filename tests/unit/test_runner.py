@@ -52,9 +52,10 @@ def test_execute_ask_streams_and_promotes_partial_error_to_exit_4(monkeypatch, t
     monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
     port, t, stop = _start_socks5_ok()
     try:
+        pdir = tmp_path / "data" / "profiles" / "p1"
         cfg = Config(
             default_profile="free-1",
-            profiles={"free-1": ProfileConfig(type="free", user_data_dir=str(tmp_path / "p1"))},
+            profiles={"free-1": ProfileConfig(type="free", user_data_dir=str(pdir))},
         )
         cfg.proxy.url = f"socks5://127.0.0.1:{port}"
         tz_t = httpx.MockTransport(
@@ -80,7 +81,7 @@ def test_execute_ask_streams_and_promotes_partial_error_to_exit_4(monkeypatch, t
         assert res.repo_path == str(tmp_path.resolve())
         assert starts == [(None, "free-1", "free", str(tmp_path.resolve()))]
         assert fb_ok.calls[0]["model"] is None
-        assert active_slot_count(tmp_path / "p1", 3) == 0
+        assert active_slot_count(pdir, 3) == 0
 
         # Review Focus #5: error AFTER >=1 delta -> exit 4
         fb_partial = FakeBackend(
@@ -98,7 +99,7 @@ def test_execute_ask_streams_and_promotes_partial_error_to_exit_4(monkeypatch, t
             )
         assert exc_partial.value.exit_code == EXIT_PARTIAL
         assert exc_partial.value.code == "PARTIAL_RESPONSE"
-        assert active_slot_count(tmp_path / "p1", 3) == 0
+        assert active_slot_count(pdir, 3) == 0
 
         # Error BEFORE any delta -> preserve original exit code (1)
         fb_early = FakeBackend(
@@ -115,7 +116,7 @@ def test_execute_ask_streams_and_promotes_partial_error_to_exit_4(monkeypatch, t
                 on_delta=lambda _: None,
             )
         assert exc_early.value.exit_code == 1
-        assert active_slot_count(tmp_path / "p1", 3) == 0
+        assert active_slot_count(pdir, 3) == 0
 
         # Non-streaming error AFTER chunks (on_delta=None) -> preserve original exit code (1), NOT PARTIAL_RESPONSE (4)
         fb_non_stream = FakeBackend(
@@ -134,7 +135,7 @@ def test_execute_ask_streams_and_promotes_partial_error_to_exit_4(monkeypatch, t
         assert exc_non_stream.value.exit_code == 1
         assert exc_non_stream.value.code == "RESPONSE_TIMEOUT"
         assert fb_non_stream.shutdown_idle_calls == 1
-        assert active_slot_count(tmp_path / "p1", 3) == 0
+        assert active_slot_count(pdir, 3) == 0
     finally:
         stop.set()
         t.join(timeout=1.0)
@@ -144,9 +145,10 @@ def test_execute_status_returns_profile_state(monkeypatch, tmp_path):
     monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
     port, t, stop = _start_socks5_ok()
     try:
+        paid_dir = tmp_path / "data" / "profiles" / "paid"
         cfg = Config(
             default_profile="paid-1",
-            profiles={"paid-1": ProfileConfig(type="paid", max_concurrency=2, user_data_dir=str(tmp_path / "paid"))},
+            profiles={"paid-1": ProfileConfig(type="paid", max_concurrency=2, user_data_dir=str(paid_dir))},
         )
         cfg.proxy.url = f"socks5://127.0.0.1:{port}"
         tz_t = httpx.MockTransport(

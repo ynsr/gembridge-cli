@@ -14,6 +14,7 @@ from filelock import FileLock
 
 from .config import Config, ProfileConfig, state_dir
 from .errors import GemdelegateError
+from .proxy import redact_proxy_url
 
 
 class TimezoneResult(NamedTuple):
@@ -118,9 +119,10 @@ def verify_timezone(
     ip = ""
     source = "live"
 
+    cache_key = redact_proxy_url(proxy_url)
     with FileLock(str(lock_path), timeout=10.0):
         cache = _read_cache(cache_path)
-        entry = cache.get(proxy_url)
+        entry = cache.get(cache_key)
         checked_at = entry.get("checked_at") if isinstance(entry, dict) else None
         if (
             not refresh
@@ -140,7 +142,7 @@ def verify_timezone(
                 max(cfg.proxy.connect_timeout_s, 5.0),
                 transport,
             )
-            cache[proxy_url] = {"tz": detected_tz, "ip": ip, "checked_at": ts}
+            cache[cache_key] = {"tz": detected_tz, "ip": ip, "checked_at": ts}
             cache_path.write_text(json.dumps(cache, indent=2), encoding="utf-8")
 
     if cfg.proxy.timezone_mode == "strict" and detected_tz != expected_tz:

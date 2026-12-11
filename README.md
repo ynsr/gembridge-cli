@@ -30,12 +30,12 @@ gemdelegate completions show bash                      # bash|zsh|fish (also ins
 
 ## Commands
 
-- `ask` — Send a prompt to Gemini Web (`--file`/`-f`/`--prompt-file`, `--repo`/`--repo-path`, `--profile`/`-p`, `--type`/`--profile-type`/`--tier`, `--model`/`-m`, `--stream`, `--output`/`-o`, `--json`).
-- `login` — Open a headed browser to authenticate a profile (`--profile`/`-p`, `--proxy`, `--timezone`, `--timeout`).
-- `status` — Inspect proxy, timezone, auth, and slot status (`--profile`/`-p`, `--type`/`--profile-type`/`--tier`, `--output`/`-o`, `--json`).
+- `ask` — Send a prompt to Gemini Web (`--file`/`-f`/`--prompt-file`, `--repo`/`--repo-path`, `--profile`/`-p`, `--model`/`-m`, `--stream`, `--output`/`-o`, `--json`).
+- `login` — Open a headed browser to authenticate a profile (`--profile`/`-p`, `--expected-email`, `--proxy`, `--timezone`, `--timeout`).
+- `status` — Inspect proxy, timezone, auth, and slot status (`--profile`/`-p`, `--output`/`-o`, `--json`).
 - `doctor` — Run health checks (`--output`/`-o`, `--json`, `--refresh-timezone`).
 - `schema` — Emit JSON Schema for config and result types.
-- `profile` — Manage profiles (`add`, `list`, `show`, `use`, `remove`).
+- `profile` — Manage profiles (`add`, `list`, `show`, `use`, `rotate`, `resume`, `remove`).
 - `completions` — Generate shell completion scripts (`show bash|zsh|fish`).
 
 ## Contract
@@ -43,6 +43,6 @@ gemdelegate completions show bash                      # bash|zsh|fish (also ins
 - stdout carries data only; logs, prompts, and errors go to stderr.
 - Output formats: `--output text|markdown|json|csv|tsv` (`--json` alias for JSON).
 - Help modes: `-h`/`--help` prints plain-text agent help; `-hc`/`--help-compact` prints Rich compact help; `--help-json` emits JSON. Override with `GEMDELEGATE_HELP=full|compact`.
-- Exit codes: `0` success · `1` error · `2` usage/config · `3` network/proxy/auth · `4` partial.
+- Exit codes: `0` success · `1` error · `2` usage/config · `3` network/proxy · `4` partial · `5` `NEEDS_HUMAN` · `6` `RATE_LIMITED`.
 - `NO_COLOR`, `TERM=dumb`, and `--no-color` suppress styling.
 - Config directory defaults to platformdirs user config dir; override with `GEMDELEGATE_CONFIG_DIR`.

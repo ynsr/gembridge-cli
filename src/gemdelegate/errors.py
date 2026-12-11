@@ -1,12 +1,16 @@
-"""errors.py: structured error types and exit-code mapping."""
+"""errors.py: Structured CLI errors and exit code mapping."""
 
 from __future__ import annotations
+
+from dataclasses import dataclass
 
 EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_USAGE = 2
 EXIT_NETWORK = 3
 EXIT_PARTIAL = 4
+EXIT_NEEDS_HUMAN = 5
+EXIT_RATE_LIMITED = 6
 
 ERROR_EXIT_CODES: dict[str, int] = {
     "MODEL_NOT_FOUND": EXIT_ERROR,
@@ -20,34 +24,37 @@ ERROR_EXIT_CODES: dict[str, int] = {
     "PROXY_UNREACHABLE": EXIT_NETWORK,
     "TIMEZONE_MISMATCH": EXIT_NETWORK,
     "TIMEZONE_CHECK_FAILED": EXIT_NETWORK,
-    "LOGIN_REQUIRED": EXIT_NETWORK,
-    "VERIFICATION_REQUIRED": EXIT_NETWORK,
     "PROFILE_BUSY": EXIT_NETWORK,
     "NETWORK_ERROR": EXIT_NETWORK,
     "PARTIAL_RESPONSE": EXIT_PARTIAL,
+    "LOGIN_REQUIRED": EXIT_NEEDS_HUMAN,
+    "VERIFICATION_REQUIRED": EXIT_NEEDS_HUMAN,
+    "ACCOUNT_MISMATCH": EXIT_NEEDS_HUMAN,
+    "TOS_REQUIRED": EXIT_NEEDS_HUMAN,
+    "UNRECOGNIZED_CARD": EXIT_NEEDS_HUMAN,
+    "PROFILE_HALTED": EXIT_NEEDS_HUMAN,
+    "RATE_LIMITED": EXIT_RATE_LIMITED,
 }
 
 
 def exit_code_for(code: str) -> int:
-    """Return process exit code (1..4) for a symbolic Gemdelegate error code."""
     return ERROR_EXIT_CODES.get(code, EXIT_ERROR)
 
 
+@dataclass
 class GemdelegateError(Exception):
-    """Domain error with machine code, human message, and recovery hint."""
+    code: str
+    message: str
+    hint: str | None = None
+    exit_code: int = -1
 
-    def __init__(self, code: str, message: str, hint: str = "", exit_code: int | None = None) -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
-        self.hint = hint
-        self.exit_code = exit_code if exit_code is not None else exit_code_for(code)
+    def __post_init__(self) -> None:
+        if self.exit_code < 0:
+            self.exit_code = exit_code_for(self.code)
+        super().__init__(self.message)
 
-    def to_dict(self) -> dict[str, dict[str, str]]:
-        return {
-            "error": {
-                "code": self.code,
-                "message": self.message,
-                "hint": self.hint,
-            }
-        }
+    def to_dict(self) -> dict[str, object]:
+        payload: dict[str, object] = {"code": self.code, "message": self.message}
+        if self.hint:
+            payload["hint"] = self.hint
+        return {"error": payload}

@@ -4,29 +4,57 @@ from __future__ import annotations
 
 import json
 import os
+import sys
+from pathlib import Path
 from typing import Annotated, cast
 
 import typer
 
 from .cli_help import RichHelpGroup
 from .config import (
-    ProfileConfig,
     ProfileType,
     add_profile,
     load_config,
     remove_profile,
     resolve_profile_dir,
+    state_dir,
     use_profile,
 )
 from .errors import GemdelegateError
 from .output import emit_records
+from .proxy import redact_proxy_url
+from .safety import (
+    assert_profile_not_halted,
+    clear_halt_state,
+    find_recent_halt_warning,
+    read_halt_state,
+    read_identity_marker,
+    record_rotation_event,
+)
 
-PROFILE_COLUMNS = ["name", "type", "default_model", "max_concurrency", "enabled", "user_data_dir", "imported"]
+PROFILE_COLUMNS = [
+    "name",
+    "type",
+    "default_model",
+    "max_concurrency",
+    "enabled",
+    "browser_binary",
+    "identity",
+    "halted",
+    "imported",
+    "user_data_dir",
+]
 
 
-def _is_imported_profile(prof: ProfileConfig) -> bool:
-    """Return True for legacy profiles created by the removed import-brave command."""
-    return prof.password_store == "auto" and "brave" in prof.browser_binary.lower()
+def _profile_state_fields(pdir: Path) -> dict[str, object]:
+    """Derive identity, halt, and login-provenance (imported) state from on-disk markers."""
+    marker = read_identity_marker(pdir)
+    halt = read_halt_state(pdir)
+    return {
+        "identity": marker.expected_email if marker is not None else "",
+        "halted": halt.code if halt is not None else "",
+        "imported": marker is None or marker.created_via != "login",
+    }
 
 profile_app = typer.Typer(
     cls=RichHelpGroup,
@@ -82,18 +110,24 @@ def profile_list(
 ) -> None:
     """List configured browser profiles."""
     cfg = load_config()
-    rows = [
-        {
-            "name": name,
-            "type": prof.type,
-            "default_model": prof.default_model or "",
-            "max_concurrency": prof.max_concurrency,
-            "enabled": prof.enabled,
-            "user_data_dir": str(resolve_profile_dir(name, prof)),
-            "imported": _is_imported_profile(prof),
-        }
-        for name, prof in cfg.profiles.items()
-    ]
+    rows = []
+    for name, prof in cfg.profiles.items():
+        pdir = resolve_profile_dir(name, prof)
+        state = _profile_state_fields(pdir)
+        rows.append(
+            {
+                "name": name,
+                "type": prof.type,
+                "default_model": prof.default_model or "",
+                "max_concurrency": prof.max_concurrency,
+                "enabled": prof.enabled,
+                "browser_binary": prof.browser_binary,
+                "identity": state["identity"],
+                "halted": state["halted"],
+                "imported": state["imported"],
+                "user_data_dir": str(pdir),
+            }
+        )
     fmt = (output or ("json" if as_json else "table")).lower()
     emit_records(rows, fmt, columns=PROFILE_COLUMNS, no_color=is_no_color())
 
@@ -112,17 +146,23 @@ def profile_show(
             "PROFILE_NOT_FOUND", f"profile {name!r} does not exist", "run `gemdelegate profile list`"
         )
     prof = cfg.profiles[name]
+    pdir = resolve_profile_dir(name, prof)
+    state = _profile_state_fields(pdir)
     record = {
         "name": name,
         "type": prof.type,
         "default_model": prof.default_model or "",
-        "proxy": prof.proxy or cfg.proxy.url,
+        "proxy": redact_proxy_url(prof.proxy or cfg.proxy.url),
         "timezone": prof.timezone or cfg.proxy.timezone,
         "max_concurrency": prof.max_concurrency,
         "enabled": prof.enabled,
         "default": name == cfg.default_profile,
+        "browser_binary": prof.browser_binary,
         "password_store": prof.password_store,
-        "user_data_dir": str(resolve_profile_dir(name, prof)),
+        "identity": state["identity"],
+        "halted": state["halted"],
+        "imported": state["imported"],
+        "user_data_dir": str(pdir),
     }
     fmt = (output or ("json" if as_json else "table")).lower()
     if fmt == "json":
@@ -143,7 +183,7 @@ def profile_add(
     timezone: Annotated[str | None, typer.Option("--timezone", help="Profile timezone override")] = None,
     max_concurrency: Annotated[
         int, typer.Option("--max-concurrency", min=1, max=3, help="Max concurrent slots (1..3)")
-    ] = 3,
+    ] = 1,
     user_data_dir: Annotated[str, typer.Option("--user-data-dir", help="Custom browser profile directory")] = "",
     browser_binary: Annotated[str, typer.Option("--browser-binary", help="Custom browser binary path")] = "",
     set_default: Annotated[
@@ -177,18 +217,74 @@ def profile_add(
         print(f"Added profile '{name}' ({ptype}) at {prof_dir}")
 
 
+def _switch_default_profile(name: str, *, action: str, as_json: bool) -> None:
+    cfg = load_config()
+    if name not in cfg.profiles:
+        raise GemdelegateError(
+            "PROFILE_NOT_FOUND",
+            f"profile {name!r} does not exist",
+            "run `gmd profile list` to see available profiles",
+        )
+    pdir = resolve_profile_dir(name, cfg.profiles[name])
+    assert_profile_not_halted(pdir, name)
+    profile_dirs = {n: resolve_profile_dir(n, p) for n, p in cfg.profiles.items()}
+    warning = find_recent_halt_warning(profile_dirs, target_profile=name, window_s=cfg.rotation_warn_window_s)
+    if warning:
+        print(f"warning: {warning}", file=sys.stderr)
+    prev = cfg.default_profile
+    use_profile(name)
+    record_rotation_event(state_dir(), from_profile=prev, to_profile=name, action=action, warning=warning or "")
+    if as_json:
+        payload: dict[str, object] = {"default_profile": name, "previous_profile": prev}
+        if warning:
+            payload["warning"] = warning
+        print(json.dumps(payload))
+    else:
+        print(f"Default profile set to '{name}'.")
+
+
 @profile_app.command("use")
 def profile_use(
     name: Annotated[str, typer.Argument(help="Profile name", autocompletion=complete_profiles)],
     as_json: JsonFlag = False,
     no_color: NoColor = False,
 ) -> None:
-    """Set the default profile."""
-    use_profile(name)
+    """Set the default profile (refuses halted profiles; writes rotation audit log)."""
+    _switch_default_profile(name, action="use", as_json=as_json)
+
+
+@profile_app.command("rotate")
+def profile_rotate(
+    name: Annotated[str, typer.Argument(help="Target profile name", autocompletion=complete_profiles)],
+    as_json: JsonFlag = False,
+    no_color: NoColor = False,
+) -> None:
+    """Manually rotate the default profile (audited; refuses halted profiles)."""
+    _switch_default_profile(name, action="rotate", as_json=as_json)
+
+
+@profile_app.command("resume")
+def profile_resume(
+    name: Annotated[str, typer.Argument(help="Halted profile name", autocompletion=complete_profiles)],
+    as_json: JsonFlag = False,
+    no_color: NoColor = False,
+) -> None:
+    """Clear a profile's persistent halt marker (.halted.json) after manual resolution."""
+    cfg = load_config()
+    if name not in cfg.profiles:
+        raise GemdelegateError(
+            "PROFILE_NOT_FOUND",
+            f"profile {name!r} does not exist",
+            "run `gmd profile list` to see available profiles",
+        )
+    pdir = resolve_profile_dir(name, cfg.profiles[name])
+    cleared = clear_halt_state(pdir)
     if as_json:
-        print(json.dumps({"default_profile": name}))
+        print(json.dumps({"profile": name, "resumed": cleared}))
+    elif cleared:
+        print(f"Resumed profile '{name}' (cleared halt marker).")
     else:
-        print(f"Default profile set to '{name}'.")
+        print(f"Profile '{name}' was not halted.")
 
 
 @profile_app.command("remove")
