@@ -42,6 +42,10 @@ def register_cli_help_catalog() -> None:
                 "Inspect and stop long-lived profile browser processes.",
                 "browser status -> browser stop",
             ),
+            "task": GroupMeta(
+                "Inspect and cancel queued MCP tasks.",
+                "task status [TASK_ID] -> task cancel <TASK_ID>",
+            ),
             "completions": GroupMeta(
                 "Generate shell completion scripts.",
                 "completions show bash|zsh|fish",
@@ -125,6 +129,7 @@ def register_cli_help_catalog() -> None:
             ),
             "profile": HelpMeta(summary="Manage browser profiles.", panel="Management"),
             "browser": HelpMeta(summary="Inspect and stop long-lived profile browsers.", panel="Management"),
+            "task": HelpMeta(summary="Inspect and cancel queued MCP tasks.", panel="Management"),
             "completions": HelpMeta(summary="Generate shell completion scripts.", panel="Management"),
             "profile list": HelpMeta(
                 summary="List configured browser profiles.",
@@ -187,6 +192,19 @@ def register_cli_help_catalog() -> None:
                     "gmd browser stop --profile work",
                     "gmd browser stop --all --json",
                 ),
+            ),
+            "task status": HelpMeta(
+                summary="Show status for a task or list recent queued tasks.",
+                safety=("read-only",),
+                key_flags="--json",
+                examples=("gmd task status", "gmd task status abc12345 --json"),
+            ),
+            "task cancel": HelpMeta(
+                summary="Cancel a pending or claimed MCP task.",
+                safety=("mutates-local", "idempotent"),
+                required="<task_id>",
+                key_flags="--reason, --json",
+                examples=("gmd task cancel abc12345", "gmd task cancel abc12345 --reason 'superseded' --json"),
             ),
             "completions show": HelpMeta(
                 summary="Print shell completion script.",

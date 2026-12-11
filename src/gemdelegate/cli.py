@@ -28,6 +28,7 @@ from .cli_profile import (
     is_no_color,
     profile_app,
 )
+from .cli_task import task_app
 from .config import ApprovalMode, Config, load_config
 from .doctor import run_doctor
 from .dom_inspect import render_text
@@ -79,6 +80,7 @@ app = typer.Typer(
 )
 app.add_typer(profile_app, name="profile")
 app.add_typer(browser_app, name="browser")
+app.add_typer(task_app, name="task")
 
 completions_app = typer.Typer(
     cls=RichHelpGroup,

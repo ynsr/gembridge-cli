@@ -23,7 +23,7 @@ MAX_REPORT_SUMMARY_BYTES = 64 * 1024
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 
 TaskOutcome = Literal["completed", "blocked", "failed"]
-TaskStatus = Literal["pending", "claimed", "reported"]
+TaskStatus = Literal["pending", "claimed", "reported", "cancelled"]
 
 
 class TaskReport(pydantic.BaseModel):
@@ -44,6 +44,8 @@ class TaskRecord(pydantic.BaseModel):
     expires_at: float
     status: TaskStatus = "pending"
     claimed_at: float | None = None
+    cancelled_at: float | None = None
+    cancel_reason: str = ""
     report: TaskReport | None = None
 
 
@@ -179,8 +181,12 @@ def claim_task(task_id: str, *, now: float | None = None) -> TaskRecord:
         rec = _read_record(task_path)
         if rec is None:
             raise ValueError(f"task {task_id!r} not found")
+        if rec.status == "cancelled":
+            raise ValueError(f"task {task_id!r} was cancelled")
         if ts > rec.expires_at:
             raise ValueError(f"task {task_id!r} has expired")
+        if rec.status == "cancelled":
+            raise ValueError(f"task {task_id!r} was cancelled")
         if rec.status == "claimed":
             raise ValueError(f"task {task_id!r} was already claimed (single-use)")
         if rec.status == "reported":
@@ -209,6 +215,8 @@ def report_task_done(
         rec = _read_record(task_path)
         if rec is None:
             raise ValueError(f"task {task_id!r} not found")
+        if rec.status == "cancelled":
+            raise ValueError(f"task {task_id!r} was cancelled")
         if ts > rec.expires_at:
             raise ValueError(f"task {task_id!r} has expired")
         report = TaskReport(
@@ -226,14 +234,64 @@ def report_task_done(
 
 def read_task_report(task_id: str) -> TaskReport | None:
     """Fast non-destructive poll helper returning the TaskReport once reported."""
+    rec = get_task(task_id)
+    if rec is None:
+        return None
+    return rec.report
+
+
+def get_task(task_id: str) -> TaskRecord | None:
+    """Return a TaskRecord by task_id, or None if missing or invalid."""
     try:
         task_path, _ = _task_paths(task_id)
     except ValueError:
         return None
-    rec = _read_record(task_path)
-    if rec is None:
-        return None
-    return rec.report
+    return _read_record(task_path)
+
+
+def list_tasks(
+    *,
+    include_expired: bool = True,
+    limit: int = 20,
+    now: float | None = None,
+) -> list[TaskRecord]:
+    """List persisted tasks sorted newest-first by created_at."""
+    base = _tasks_dir()
+    ts = time.time() if now is None else float(now)
+    records: list[TaskRecord] = []
+    for path in base.glob("*.json"):
+        rec = _read_record(path)
+        if rec is None:
+            continue
+        if not include_expired and ts > rec.expires_at:
+            continue
+        records.append(rec)
+    records.sort(key=lambda r: r.created_at, reverse=True)
+    return records[: max(0, int(limit))]
+
+
+def cancel_task(
+    task_id: str,
+    *,
+    reason: str = "cancelled by user",
+    now: float | None = None,
+) -> TaskRecord:
+    """Atomically cancel a pending or claimed task under its file lock."""
+    task_path, lock_path = _task_paths(task_id)
+    ts = time.time() if now is None else float(now)
+    with FileLock(str(lock_path), timeout=10.0):
+        rec = _read_record(task_path)
+        if rec is None:
+            raise ValueError(f"task {task_id!r} not found")
+        if rec.status == "reported":
+            raise ValueError(f"task {task_id!r} was already reported")
+        if rec.status == "cancelled":
+            return rec
+        rec.status = "cancelled"
+        rec.cancelled_at = ts
+        rec.cancel_reason = reason
+        _write_record(task_path, rec)
+        return rec
 
 
 def build_wakeup_prompt(
