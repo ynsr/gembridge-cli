@@ -179,7 +179,7 @@ def test_approvals_config_defaults_and_validation():
     assert cfg.approvals.per_tool == {}
     assert cfg.approvals.max_auto_approvals_per_ask == 25
     assert cfg.approvals.max_same_tool_always_repeats == 2
-    assert cfg.approvals.click_delay_ms == 250
+    assert cfg.approvals.click_delay_ms == 2500
     assert cfg.approvals.manual_timeout_s == 120.0
 
     with pytest.raises(pydantic.ValidationError):

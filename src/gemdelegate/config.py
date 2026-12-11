@@ -169,7 +169,7 @@ class ApprovalsConfig(pydantic.BaseModel):
     allowed_apps: list[str] = pydantic.Field(default_factory=lambda: ["Gembridge"])
     max_auto_approvals_per_ask: int = 25
     max_same_tool_always_repeats: int = 2
-    click_delay_ms: int = 250
+    click_delay_ms: int = 2500
     manual_timeout_s: float = 120.0
 
     @pydantic.field_validator("max_auto_approvals_per_ask", "click_delay_ms")

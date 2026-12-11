@@ -68,7 +68,7 @@ default_mode = "always_allow"
 allowed_apps = ["Gembridge"]
 max_auto_approvals_per_ask = 25
 max_same_tool_always_repeats = 2
-click_delay_ms = 250
+click_delay_ms = 2500
 manual_timeout_s = 120.0
 
 [approvals.per_tool]

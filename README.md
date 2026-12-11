@@ -51,7 +51,7 @@ Config lives at `GEMDELEGATE_CONFIG_DIR/config.toml` (defaults to platformdirs u
 - `[browser]` — `headed_default = true`, `keep_alive = true`, `webrtc_js_patch = false`.
 - `[pacing]` — Deterministic fixed spacing: `min_delay_s = 5.0`, `daily_cap = 50`, `model_cooldown_s = 0.0`, `wait_for_delay = true` (no random jitter).
 - `[mcp]` — `enabled = true`, `app_mention = "@Gembridge"`, `gembridge_health_url = "http://127.0.0.1:8787/health"`, `task_ttl_s = 600`, `max_prompt_bytes = 44000`, `nudge_enabled = true`, `nudge_wait_s = 30.0`, `acceptance_timeout_s = 120.0`, `acceptance_retries = 1`, `tunnel_url = ""`, `[mcp.workspace_roots]` (`"" = "~/projects"`, `"@dev" = "~/dev"`).
-- `[approvals]` — `default_mode = "always_allow"`, `allowed_apps = ["Gembridge"]`, `max_auto_approvals_per_ask = 25`, `max_same_tool_always_repeats = 2`, `click_delay_ms = 250`, `manual_timeout_s = 120.0`, `[approvals.per_tool]`.
+- `[approvals]` — `default_mode = "always_allow"`, `allowed_apps = ["Gembridge"]`, `max_auto_approvals_per_ask = 25`, `max_same_tool_always_repeats = 2`, `click_delay_ms = 2500`, `manual_timeout_s = 120.0`, `[approvals.per_tool]`.
 
 Guides:
 - [docs/tunnels.md](docs/tunnels.md) — Public HTTPS ingress options (Tailscale Funnel, Cloudflare Tunnel, ngrok, VPS reverse proxy, private VPN & port-forward caveats).
