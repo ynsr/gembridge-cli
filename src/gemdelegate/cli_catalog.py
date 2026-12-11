@@ -82,11 +82,11 @@ def register_cli_help_catalog() -> None:
             "inspect-dom": HelpMeta(
                 summary="Calibrate selectors: report matches + semantic candidates (0 prompts, headed).",
                 panel="Management",
-                safety=("read-only",),
+                safety=("mutates-local",),
                 key_flags="--profile/-p, --dump-dom, --write-config, --json",
                 constraints=(
                     "Headed CDP only; verifies page state and identity before reading DOM."
-                    " --write-config merges [selectors] into config.toml only when passed."
+                    " Read-only by default; writes files only with --dump-dom or --write-config."
                 ),
                 examples=("gmd inspect-dom --profile work --json", "gmd inspect-dom -p work --write-config"),
             ),

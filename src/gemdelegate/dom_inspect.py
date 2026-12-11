@@ -32,11 +32,31 @@ ALL_FIELDS: tuple[str, ...] = (*CONFIG_FIELDS, IDENTITY_FIELD)
 TOP_N = 3
 
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_GOOGLE_ACCOUNT_RE = re.compile(r"(?i)\bGoogle Account\s*:[^\n]*")
+_GOOGLE_ACCOUNT_LABEL_RE = re.compile(r"(?is)\bGoogle Account\s*:.*")
+_LOCALE_ACCOUNT_RE = re.compile(r"^([^:\n]{1,40}?)\s*:\s*(?!\[email\]\s*$)[^\n]+?\[email\][^\n]*$")
+_LOCALE_ACCOUNT_LABEL_RE = re.compile(r"(?s)^([^:\n]{1,40}?)\s*:\s*(?!\[email\]\s*$).+?\[email\].*$")
 _LONG_TOKEN_RE = re.compile(r"[A-Za-z0-9_\-./+=]{32,}")
 _COOKIE_RE = re.compile(r"\b(?:__Secure-[\w-]+|SID|HSID|SSID|APISID|SAPISID|NID|SIDCC)=[^;\s\"']+")
-_SECRET_RE = re.compile(r"(?i)\b(token|cookie|secret|password|authorization|bearer)\b\s*[:=]?\s*\S+")
+_SECRET_KEY = (
+    r"[A-Za-z0-9_-]*?"
+    r"(?:token|cookie|secret|password|passwd|credential|(?:api|auth|private|access|secret|csrf|session)[_-]?key"
+    r"|session_id|csrf)[A-Za-z0-9_-]*"
+)
+_SECRET_VAL = r'(?:"[^"\n]*"|\'[^\'\n]*\'|\S+)'
+_AUTH_SCHEME = r"(?:bearer|basic|token)"
+_SECRET_RE = re.compile(
+    rf"(?i)\b(?:authorization(?:[ \t]*[:=][ \t]*(?:{_AUTH_SCHEME}[ \t]+)?|[ \t]+(?:bearer|basic)[ \t]+){_SECRET_VAL}"
+    rf"|bearer(?:[ \t]*[:=])?[ \t]+{_SECRET_VAL}"
+    rf"|{_SECRET_KEY}[\"']?[ \t]*[:=][ \t]*{_SECRET_VAL})"
+)
+_EMBEDDED_URL_RE = re.compile(r"https?://[^\s\"'<>]+")
+_URL_SCHEME_HOST_RE = re.compile(r"^((?:https?:)?//)([^/\s]+)([^\s]*)$", re.IGNORECASE)
 _DROP_ATTR_RE = re.compile(r"(?i)^(jslog|jsaction|jscontroller|jsname|jsmodel|jsdata|nonce|value|style)$")
 _SECRET_ATTR_RE = re.compile(r"(?i)(cookie|token|auth|secret|csrf|session|password)")
+_URL_ATTRS = frozenset({"href", "src", "action", "data-url", "data-href", "formaction"})
+_DROP_TEXT_TAGS = frozenset({"textarea"})
+_DROP_TEXT_PREFIXES = ("model-response", "user-query")
 _SKIP_TAGS = frozenset({"script", "style", "noscript", "svg", "template"})
 _VOID_TAGS = frozenset(
     {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
@@ -44,13 +64,7 @@ _VOID_TAGS = frozenset(
 _TITLE_RE = re.compile(r"(?i)(conversation-title|chat-title|conversation-name)")
 _MAX_TEXT = 60
 _BAD_SELECTOR_RE = re.compile(r":nth-|:first-child|:last-child|#|_ngcontent|_nghost|ng-tns|cdk-\w+-\d|\bmat-mdc-\w+-\d")
-
-
-def _redact(value: str) -> str:
-    value = _EMAIL_RE.sub("[email]", value)
-    value = _COOKIE_RE.sub("[redacted]", value)
-    value = _SECRET_RE.sub("[redacted]", value)
-    return _LONG_TOKEN_RE.sub(_token_sub, value)
+_SAFE_TAG_RE = re.compile(r"^[A-Za-z][A-Za-z0-9-]*$")
 
 
 def _token_sub(m: re.Match[str]) -> str:
@@ -59,46 +73,119 @@ def _token_sub(m: re.Match[str]) -> str:
     return "[redacted]" if mixed or len(tok) >= 48 else tok
 
 
+def _sanitize_url(url: str, *, keep_path: bool = False) -> str:
+    base = re.split(r"[?#]", url.strip(), maxsplit=1)[0]
+    m = _URL_SCHEME_HOST_RE.match(base)
+    if m:
+        prefix, authority, path = m.group(1), m.group(2), m.group(3)
+        host_port = authority.rsplit("@", 1)[-1]
+        if not keep_path or not path:
+            return f"{prefix}{host_port}"
+        clean_path = "/".join(_redact(seg, preserve_urls=False) for seg in path.split("/"))
+        return f"{prefix}{host_port}{clean_path}"
+    if "/" in base and not base.lower().startswith(("data:", "javascript:", "vbscript:")):
+        return "/".join(_redact(seg, preserve_urls=False) for seg in base.split("/"))
+    return _redact(base, preserve_urls=False)
+
+
+def _redact(value: str, *, preserve_urls: bool = True) -> str:
+    value = _GOOGLE_ACCOUNT_RE.sub("Google Account", value)
+    value = _EMAIL_RE.sub("[email]", value)
+    value = _LOCALE_ACCOUNT_RE.sub(r"\1", value)
+    value = _COOKIE_RE.sub("[redacted]", value)
+    value = _SECRET_RE.sub("[redacted]", value)
+    if not preserve_urls:
+        return _LONG_TOKEN_RE.sub(_token_sub, value)
+    out: list[str] = []
+    pos = 0
+    for m in _EMBEDDED_URL_RE.finditer(value):
+        out.append(_LONG_TOKEN_RE.sub(_token_sub, value[pos : m.start()]))
+        out.append(_sanitize_url(m.group(0), keep_path=True))
+        pos = m.end()
+    out.append(_LONG_TOKEN_RE.sub(_token_sub, value[pos:]))
+    return "".join(out)
+
+
+def _clean_srcset(value: str) -> str:
+    parts: list[str] = []
+    for item in re.split(r"\s*,\s+|(?<=\d[wx]),(?=\S)|,(?=(?:https?:)?//|/)", value.strip()):
+        if not item:
+            continue
+        tokens = item.split(None, 1)
+        url_part = _sanitize_url(tokens[0], keep_path=False)
+        parts.append(f"{url_part} {_redact(tokens[1])}" if len(tokens) == 2 else url_part)
+    return ", ".join(parts)
+
+
 def _clean_attr(name: str, value: str) -> str | None:
     lname = name.lower()
     if _DROP_ATTR_RE.match(lname) or lname.startswith(("_ngcontent", "_nghost")) or _SECRET_ATTR_RE.search(lname):
         return None
-    if lname in {"href", "src", "action"}:
-        value = re.split(r"[?#]", value, maxsplit=1)[0]
+    if lname in _URL_ATTRS:
+        return _sanitize_url(value, keep_path=False)
+    if lname == "ping":
+        return " ".join(_sanitize_url(tok, keep_path=False) for tok in value.split())
+    if lname == "srcset":
+        return _clean_srcset(value)
+    if lname in {"aria-label", "title"}:
+        value = _GOOGLE_ACCOUNT_LABEL_RE.sub("Google Account", value)
+        value = _LOCALE_ACCOUNT_LABEL_RE.sub(r"\1", _EMAIL_RE.sub("[email]", value))
     return _redact(value)
+
+
+@dataclass(frozen=True)
+class _Frame:
+    tag: str
+    is_title: bool
+    drop_text: bool
 
 
 class _Sanitizer(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.out: list[str] = []
-        self._stack: list[tuple[str, bool]] = []
+        self._stack: list[_Frame] = []
         self._skip: str | None = None
         self._skip_depth = 0
         self._title_emitted = False
 
     def _open(self, tag: str, attrs: list[tuple[str, str | None]], *, selfclose: bool) -> None:
+        ltag = tag.lower()
         if self._skip is not None:
-            if tag == self._skip and not selfclose:
+            if ltag == self._skip and not selfclose:
                 self._skip_depth += 1
             return
-        if tag in _SKIP_TAGS:
+        if ltag in _SKIP_TAGS:
             if not selfclose:
-                self._skip, self._skip_depth = tag, 1
+                self._skip, self._skip_depth = ltag, 1
             return
+        is_title = bool(_TITLE_RE.search(ltag)) or any(
+            n.lower() in {"class", "data-test-id"} and _TITLE_RE.search(v or "") for n, v in attrs
+        )
+        drop_text = (
+            ltag in _DROP_TEXT_TAGS
+            or ltag.startswith(_DROP_TEXT_PREFIXES)
+            or any(
+                (n.lower() == "contenteditable" and (v is None or v.strip().lower() != "false"))
+                or (n.lower() == "data-test-id" and (v or "").strip().lower().startswith(_DROP_TEXT_PREFIXES))
+                or (n.lower() == "class" and any(c.startswith(_DROP_TEXT_PREFIXES) for c in (v or "").lower().split()))
+                for n, v in attrs
+            )
+        )
+        in_title = is_title or any(f.is_title for f in self._stack)
         parts = []
-        is_title = bool(_TITLE_RE.search(tag))
         for name, raw in attrs:
+            if in_title and name.lower() in {"aria-label", "title"}:
+                continue
             val = raw or ""
-            if name.lower() in {"class", "data-test-id"} and _TITLE_RE.search(val):
-                is_title = True
             cleaned = _clean_attr(name, val)
             if cleaned is not None:
                 parts.append(f' {name}="{html_lib.escape(cleaned, quote=True)}"' if raw is not None else f" {name}")
-        self.out.append(f"<{tag}{''.join(parts)}>")
-        if tag not in _VOID_TAGS and not selfclose:
-            self._stack.append((tag, is_title))
-            self._title_emitted = False
+        self.out.append(f"<{ltag}{''.join(parts)}>")
+        if ltag not in _VOID_TAGS and not selfclose:
+            if is_title and not any(f.is_title for f in self._stack):
+                self._title_emitted = False
+            self._stack.append(_Frame(ltag, is_title, drop_text))
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         self._open(tag, attrs, selfclose=False)
@@ -107,27 +194,30 @@ class _Sanitizer(HTMLParser):
         self._open(tag, attrs, selfclose=True)
 
     def handle_endtag(self, tag: str) -> None:
+        ltag = tag.lower()
         if self._skip is not None:
-            if tag == self._skip:
+            if ltag == self._skip:
                 self._skip_depth -= 1
                 if self._skip_depth == 0:
                     self._skip = None
             return
-        if tag in _VOID_TAGS or tag not in [t for t, _ in self._stack]:
+        if ltag in _VOID_TAGS or ltag not in [f.tag for f in self._stack]:
             return
         while self._stack:
-            top, _ = self._stack.pop()
-            self.out.append(f"</{top}>")
-            if top == tag:
+            frame = self._stack.pop()
+            self.out.append(f"</{frame.tag}>")
+            if frame.tag == ltag:
                 break
 
     def handle_data(self, data: str) -> None:
         if self._skip is not None:
             return
+        if any(f.drop_text for f in self._stack):
+            return
         text = " ".join(data.split())
         if not text:
             return
-        if any(is_title for _, is_title in self._stack):
+        if any(f.is_title for f in self._stack):
             if not self._title_emitted:
                 self.out.append("[title]")
                 self._title_emitted = True
@@ -144,7 +234,7 @@ def sanitize_html(raw: str) -> str:
     parser.feed(raw)
     parser.close()
     while parser._stack:
-        parser.out.append(f"</{parser._stack.pop()[0]}>")
+        parser.out.append(f"</{parser._stack.pop().tag}>")
     return "".join(parser.out)
 
 
@@ -207,8 +297,13 @@ class Candidate:
     matches: int | None = None
 
     def rank(self) -> int:
-        penalty = 50 if self.matches == 0 else (10 if (self.matches or 0) > 1 else 0)
-        return self.score - penalty
+        if type(self.matches) is int and self.matches == 1:
+            return self.score
+        if self.matches is None or not isinstance(self.matches, int) or isinstance(self.matches, bool):
+            return self.score - 300
+        if self.matches == 0:
+            return self.score - 200
+        return self.score - 100
 
     def to_dict(self) -> dict[str, Any]:
         return {"selector": self.selector, "score": self.score, "matches": self.matches, "evidence": self.evidence}
@@ -277,37 +372,49 @@ def _is_field(name: str, n: Node) -> bool:
     )
 
 
+def _safe_val(val: str) -> str | None:
+    if not val or any(ch in val for ch in ('"', "\\", "\n", "\r")):
+        return None
+    low = val.lower()
+    if "[redacted]" in low or "[email]" in low or "[title]" in low:
+        return None
+    return val
+
+
 def _selectors_for(name: str, n: Node) -> list[tuple[str, int]]:
     t, a = n.tag, n.attrs
+    if not _SAFE_TAG_RE.match(t):
+        return []
     out: list[tuple[str, int]] = []
-    custom = [x for x in n.ancestors() if "-" in x.tag][:3]
+    custom = [x for x in n.ancestors() if "-" in x.tag and _SAFE_TAG_RE.match(x.tag)][:3]
     root = custom[-1] if custom else None
-    if a.get("data-test-id"):
-        out.append((f'{t}[data-test-id="{a["data-test-id"]}"]', 95))
-    label = a.get("aria-label", "")
-    if "[email]" in label or "[email]" in a.get("title", ""):
+    if dtid := _safe_val(a.get("data-test-id", "")):
+        out.append((f'{t}[data-test-id="{dtid}"]', 95))
+    raw_label = a.get("aria-label", "")
+    if "[email]" in raw_label or "[email]" in a.get("title", ""):
         out.append((f'{t}[aria-label*="@"]', 85))
-    elif label and len(label) <= 60:
+    elif (label := _safe_val(raw_label)) and len(label) <= 60:
         out.append((f'{t}[aria-label="{label}"]', 90))
     if root is not None:
-        dv = next((x for x in custom if x.attrs.get("data-value")), None)
-        if dv is not None:
-            scope = f"{root.tag} " if dv is not root else ""
-            out.append((f'{scope}{dv.tag}[data-value="{dv.attrs["data-value"]}"] {t}', 96))
-    text = n.text()
-    if name not in {"composer", IDENTITY_FIELD} and 0 < len(text) <= 24 and '"' not in text:
+        for dv in custom:
+            if dval := _safe_val(dv.attrs.get("data-value", "")):
+                scope = f"{root.tag} " if dv is not root else ""
+                out.append((f'{scope}{dv.tag}[data-value="{dval}"] {t}', 96))
+                break
+    if name not in {"composer", IDENTITY_FIELD} and (text := _safe_val(n.text())) and len(text) <= 24:
         if root is not None:
             out.append((f'{root.tag} {t}:has-text("{text}")', 88))
-        if a.get("role"):
-            out.append((f'{t}[role="{a["role"]}"]:text-is("{text}")', 80))
+        if role := _safe_val(a.get("role", "")):
+            out.append((f'{t}[role="{role}"]:text-is("{text}")', 80))
+    role_val = _safe_val(a.get("role", ""))
     if a.get("contenteditable") == "true" and custom:
         out.append((f'{custom[0].tag} {t}[contenteditable="true"]', 75))
-    if a.get("contenteditable") == "true" and a.get("role"):
-        out.append((f'{t}[contenteditable="true"][role="{a["role"]}"]', 70))
-    if a.get("role") and root is not None:
-        out.append((f'{root.tag} {t}[role="{a["role"]}"]', 60))
-    elif a.get("role"):
-        out.append((f'{t}[role="{a["role"]}"]', 45))
+    if a.get("contenteditable") == "true" and role_val:
+        out.append((f'{t}[contenteditable="true"][role="{role_val}"]', 70))
+    if role_val and root is not None:
+        out.append((f'{root.tag} {t}[role="{role_val}"]', 60))
+    elif role_val:
+        out.append((f'{t}[role="{role_val}"]', 45))
     if t == "a" and "accounts.google.com" in a.get("href", ""):
         out.append(('a[href*="accounts.google.com"]', 70))
     if "-" in t:
@@ -318,6 +425,13 @@ def _selectors_for(name: str, n: Node) -> list[tuple[str, int]]:
 
 
 def is_semantic(selector: str) -> bool:
+    if not selector or "\n" in selector or "\r" in selector:
+        return False
+    low = selector.lower()
+    if "[redacted]" in low or "[email]" in low or "[title]" in low:
+        return False
+    if selector.count('"') % 2 != 0 or re.search(r'([=\(])"[^"]*"([^\]\)\s,])', selector):
+        return False
     return not _BAD_SELECTOR_RE.search(selector)
 
 
@@ -338,9 +452,28 @@ def generate_candidates(name: str, nodes: list[Node]) -> list[Candidate]:
 
 
 async def _count(page: Any, selector: str) -> int | None:
-    with contextlib.suppress(Exception):
-        return int(await page.locator(selector).count())
-    return None
+    try:
+        loc = page.locator(selector)
+        total = int(await loc.count())
+    except Exception:
+        return None
+    if total <= 0:
+        return 0
+    if not callable(getattr(loc, "nth", None)):
+        return total
+    visible = 0
+    limit = min(total, 50)
+    for idx in range(limit):
+        try:
+            el = loc.nth(idx)
+            is_vis = getattr(el, "is_visible", None)
+            if not callable(is_vis):
+                return total
+            if await is_vis():
+                visible += 1
+        except Exception:
+            continue
+    return total if total > limit and visible > 0 else visible
 
 
 async def build_report(
@@ -360,18 +493,23 @@ async def build_report(
         cands.sort(key=lambda c: (-c.rank(), c.selector))
         matched = any((c["matches"] or 0) > 0 for c in conf)
         fields.append(FieldReport(name, conf, matched, cands[:TOP_N]))
-    report = InspectReport(profile=profile, url=url or str(getattr(page, "url", "")), fields=fields)
+    clean_url = _sanitize_url(url or str(getattr(page, "url", "")), keep_path=True)
+    report = InspectReport(profile=profile, url=clean_url, fields=fields)
     report.proposed_toml = render_toml(proposals(report))
     return report, sanitized
 
 
 def proposals(report: InspectReport) -> dict[str, list[str]]:
-    """Fields whose configured selectors all miss, with the best live-matching candidates (max 2)."""
+    """Fields whose configured selectors all miss, with unique visible live-matching candidates (max 2)."""
     out: dict[str, list[str]] = {}
     for f in report.fields:
         if f.name == IDENTITY_FIELD or f.matched:
             continue
-        sels = [c.selector for c in f.candidates if c.matches != 0][:2]
+        sels = [
+            c.selector
+            for c in f.candidates
+            if type(c.matches) is int and c.matches == 1 and is_semantic(c.selector)
+        ][:2]
         if sels:
             out[f.name] = sels
     return out
@@ -399,14 +537,37 @@ def render_text(report: InspectReport) -> str:
     return "\n".join(lines)
 
 
+def _ensure_private_dir(directory: Path) -> None:
+    """Create missing directories with 0o700; never chmod pre-existing directories."""
+    missing: list[Path] = []
+    cur = directory
+    while not cur.exists():
+        missing.append(cur)
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    for d in reversed(missing):
+        try:
+            d.mkdir(mode=0o700)
+        except FileExistsError:
+            if not d.is_dir():
+                raise
+            continue
+        os.chmod(d, 0o700)
+
+
 def dump_sanitized_dom(sanitized: str, directory: Path, prefix: str = "gemini-dom") -> Path:
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(directory, 0o700)
-    stamp = datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%S%fZ")
-    path = directory / f"{prefix}-{stamp}.html"
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(sanitized)
+    try:
+        _ensure_private_dir(directory)
+        stamp = datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%S%fZ")
+        path = directory / f"{prefix}-{stamp}.html"
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(sanitized)
+    except OSError as exc:
+        raise GemdelegateError(
+            "CONFIG_ERROR", f"cannot write DOM dump to {directory}: {exc}", "pass a writable --dump-dom directory"
+        ) from exc
     return path
 
 
@@ -425,27 +586,38 @@ def write_selectors_config(props: dict[str, list[str]], path: Path | None = None
     """Merge proposed selectors (prepended, deduped) into config.toml atomically, keeping other config."""
     target = path or config_path()
     data: dict[str, Any] = {}
-    if target.exists():
-        try:
+    try:
+        if target.exists():
             data = tomllib.loads(target.read_text(encoding="utf-8"))
-        except (OSError, tomllib.TOMLDecodeError) as exc:
-            raise GemdelegateError("CONFIG_ERROR", f"cannot read {target}: {exc}", f"fix {target}") from exc
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise GemdelegateError("CONFIG_ERROR", f"cannot read {target}: {exc}", f"fix {target}") from exc
     section = data.setdefault("selectors", {})
+    if not isinstance(section, dict):
+        raise GemdelegateError("CONFIG_ERROR", f"invalid [selectors] table in {target}", f"fix {target}")
     for name, sels in props.items():
-        section[name] = [*sels, *(s for s in section.get(name, []) if s not in sels)]
+        existing = section.get(name, [])
+        if not isinstance(existing, list):
+            raise GemdelegateError("CONFIG_ERROR", f"invalid selectors.{name} in {target}", f"fix {target}")
+        section[name] = [*sels, *(s for s in existing if s not in sels)]
     try:
         Config.model_validate(data)
     except pydantic.ValidationError as exc:
         raise GemdelegateError("CONFIG_ERROR", f"merged config invalid: {exc}", f"fix {target}") from exc
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=".config-", suffix=".tmp")
+    tmp: str | None = None
     try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=".config-", suffix=".tmp")
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(tomli_w.dumps(data))
         os.chmod(tmp, 0o600)
         os.replace(tmp, target)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
-        raise
+        tmp = None
+    except OSError as exc:
+        raise GemdelegateError(
+            "CONFIG_ERROR", f"cannot write {target}: {exc}", f"ensure {target.parent} is writable"
+        ) from exc
+    finally:
+        if tmp is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
     return target

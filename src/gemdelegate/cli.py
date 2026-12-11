@@ -303,7 +303,7 @@ def inspect_dom_cmd(
     as_json: JsonFlag = False,
     no_color: NoColor = False,
 ) -> None:
-    """Read-only selector calibration: report matches and semantic candidates (0 prompts, headed)."""
+    """Calibrate selectors: report matches and semantic candidates (0 prompts, headed; writes only with flags)."""
     report = execute_inspect(
         load_config(),
         profile_name=profile,

@@ -327,6 +327,7 @@ def test_cli_help_budgets():
         ["ask"],
         ["login"],
         ["status"],
+        ["inspect-dom"],
         ["doctor"],
         ["schema"],
         ["mcp-stdio"],
@@ -346,3 +347,17 @@ def test_cli_help_budgets():
         assert res.exit_code == 0
         assert len(res.stdout.splitlines()) <= 55, f"{leaf} exceeded 55 lines"
         assert len(res.stdout) <= 4_500, f"{leaf} exceeded 4500 chars"
+
+
+def test_inspect_dom_help_contract():
+    """inspect-dom help reflects non-read-only safety and flag-scoped local writes."""
+    res_help = runner.invoke(app, ["inspect-dom", "--help"])
+    assert res_help.exit_code == 0
+    assert "mutates-local" in res_help.stdout
+    assert "only with --dump-dom or --write-config" in res_help.stdout
+
+    res_json = runner.invoke(app, ["inspect-dom", "--help-json"])
+    assert res_json.exit_code == 0
+    meta = json.loads(res_json.stdout)
+    assert meta["safety"] == ["mutates-local"]
+    assert "read-only" not in meta["safety"]
