@@ -16,6 +16,7 @@ from .backend import GeminiBackend, PlaywrightBackend
 from .config import Config, ProfileConfig
 from .errors import GemdelegateError
 from .locking import active_slot_count
+from .pacing import enforce_pacing, record_prompt_sent
 from .pool import resolve_and_acquire_profile, resolve_profile_for_status
 from .prompt import prepare_prompt
 from .proxy import redact_proxy_url, resolve_proxy_url, verify_proxy_running
@@ -126,6 +127,8 @@ def execute_ask(
         delta_cb: Callable[[str], None] | None = _delta_wrapper if on_delta is not None else None
 
         be = backend or PlaywrightBackend(cfg.selectors)
+        enforce_pacing(acquired.name, model, cfg.pacing)
+        record_prompt_sent(acquired.name, model)
         try:
             ans = asyncio.run(
                 be.ask(

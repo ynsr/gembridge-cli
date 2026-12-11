@@ -73,6 +73,28 @@ class BrowserConfig(pydantic.BaseModel):
     webrtc_js_patch: bool = False
 
 
+class PacingConfig(pydantic.BaseModel):
+    model_config = {"extra": "forbid"}
+    min_delay_s: float = 5.0
+    daily_cap: int = 50
+    model_cooldown_s: float = 0.0
+    wait_for_delay: bool = True
+
+    @pydantic.field_validator("min_delay_s", "model_cooldown_s")
+    @classmethod
+    def _non_negative_delay(cls, v: float) -> float:
+        if v < 0:
+            raise ValueError("pacing delay must be >= 0")
+        return v
+
+    @pydantic.field_validator("daily_cap")
+    @classmethod
+    def _non_negative_cap(cls, v: int) -> int:
+        if v < 0:
+            raise ValueError("daily_cap must be >= 0")
+        return v
+
+
 class LimitsConfig(pydantic.BaseModel):
     model_config = {"extra": "forbid"}
     timeout_s: int = 300
@@ -128,6 +150,7 @@ class Config(pydantic.BaseModel):
     rotation_warn_window_s: int = 900
     proxy: ProxyConfig = ProxyConfig()
     browser: BrowserConfig = BrowserConfig()
+    pacing: PacingConfig = PacingConfig()
     limits: LimitsConfig = LimitsConfig()
     selectors: SelectorsConfig = SelectorsConfig()
     profiles: dict[str, ProfileConfig] = {}

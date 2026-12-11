@@ -13,24 +13,16 @@ from pathlib import Path
 from typing import Any, NamedTuple
 from urllib.parse import urlparse
 
-from .browser_cdp import (
-    BASE_LAUNCH_ARGS as BASE_LAUNCH_ARGS,
-)
-from .browser_cdp import (
-    build_chromium_args as build_chromium_args,
-)
-from .browser_cdp import (
-    close_profile_browser as _close_profile_browser,
-)
+from .browser_cdp import BASE_LAUNCH_ARGS as BASE_LAUNCH_ARGS
+from .browser_cdp import build_chromium_args as build_chromium_args
+from .browser_cdp import close_profile_browser as _close_profile_browser
 from .browser_cdp import (
     ensure_cdp_browser,
     launch_standalone_login,
     resolve_browser_binary,
     shutdown_idle_browser,
 )
-from .browser_cdp import (
-    patch_webrtc_preferences as patch_webrtc_preferences,
-)
+from .browser_cdp import patch_webrtc_preferences as patch_webrtc_preferences
 from .config import SelectorsConfig
 from .errors import GemdelegateError
 from .safety import read_identity_marker, verify_account_identity
@@ -126,17 +118,10 @@ class FakeBackend(GeminiBackend):
         webrtc_js_patch: bool = False, keep_alive: bool = True,
         on_delta: Callable[[str], None] | None = None,
     ) -> AskResponse:
-        self.calls.append(
-            {
-                "prompt": prompt,
-                "model": model,
-                "proxy_url": proxy_url,
-                "timezone": timezone,
-                "headed": headed,
-                "webrtc_js_patch": webrtc_js_patch,
-                "keep_alive": keep_alive,
-            }
-        )
+        self.calls.append({
+            "prompt": prompt, "model": model, "proxy_url": proxy_url, "timezone": timezone,
+            "headed": headed, "webrtc_js_patch": webrtc_js_patch, "keep_alive": keep_alive,
+        })
         if self.fail_before_stream is not None:
             raise self.fail_before_stream
         if not self.authenticated:
@@ -207,14 +192,35 @@ class PlaywrightBackend(GeminiBackend):
                     return True
         return False
 
-    async def _prepare_page(self, browser: Any, timezone: str, *, webrtc_js_patch: bool = False) -> Any:
+    async def _acquire_page(
+        self,
+        browser: Any,
+        timezone: str,
+        *,
+        webrtc_js_patch: bool = False,
+        reuse_tab: bool = True,
+    ) -> tuple[Any, bool]:
         ctx = browser.contexts[0] if browser.contexts else await browser.new_context()
-        page = await ctx.new_page()
-        if webrtc_js_patch:
+        page: Any = None
+        created_new = False
+        if reuse_tab:
+            pages = [p for p in getattr(ctx, "pages", []) if not (hasattr(p, "is_closed") and p.is_closed())]
+            page = next((p for p in pages if str(getattr(p, "url", "")).startswith("https://gemini.google.com/")), None)
+            if page is None:
+                page = next((p for p in pages if str(getattr(p, "url", "")).startswith("about:blank")), None)
+        if page is None:
+            page = await ctx.new_page()
+            created_new = True
+        if webrtc_js_patch and not getattr(page, "_gmd_webrtc_patched", False):
             await page.add_init_script(WEBRTC_DISABLE_INIT_SCRIPT)
-        cdp = await ctx.new_cdp_session(page)
-        await cdp.send("Emulation.setTimezoneOverride", {"timezoneId": timezone})
-        return page
+            with contextlib.suppress(Exception):
+                page._gmd_webrtc_patched = True
+        if getattr(page, "_gmd_tz_override", None) != timezone:
+            cdp = await ctx.new_cdp_session(page)
+            await cdp.send("Emulation.setTimezoneOverride", {"timezoneId": timezone})
+            with contextlib.suppress(Exception):
+                page._gmd_tz_override = timezone
+        return page, created_new
 
     async def _check_page_state(self, page: Any, http_statuses: list[tuple[str, int]] | None = None) -> None:
         # 1. Language-independent HTTP response status checks (429 / 403)
@@ -345,24 +351,23 @@ class PlaywrightBackend(GeminiBackend):
         async with async_playwright() as p:
             exe = resolve_browser_binary(browser_binary, p.chromium.executable_path)
             meta = ensure_cdp_browser(
-                profile_dir,
-                proxy_url=proxy_url,
-                timezone=timezone,
-                headed=headed,
-                browser_binary=exe,
-                extra_args=extra_args,
-                max_concurrency=max_concurrency,
-                password_store=password_store,
+                profile_dir, proxy_url=proxy_url, timezone=timezone, headed=headed,
+                browser_binary=exe, extra_args=extra_args,
+                max_concurrency=max_concurrency, password_store=password_store,
             )
             browser = await p.chromium.connect_over_cdp(meta.ws_url)
+            resp_handler: Callable[[Any], None] | None = None
             try:
-                page = await self._prepare_page(browser, timezone, webrtc_js_patch=webrtc_js_patch)
+                page, _ = await self._acquire_page(
+                    browser, timezone, webrtc_js_patch=webrtc_js_patch, reuse_tab=keep_alive
+                )
                 if hasattr(page, "on"):
                     def _on_response(resp: Any) -> None:
                         status = getattr(resp, "status", 0)
                         if status in (403, 429):
                             http_statuses.append((str(getattr(resp, "url", "")), int(status)))
 
+                    resp_handler = _on_response
                     page.on("response", _on_response)
 
                 await page.goto(chat_url or GEMINI_APP_URL, wait_until="domcontentloaded", timeout=30000)
@@ -422,7 +427,10 @@ class PlaywrightBackend(GeminiBackend):
                     "RESPONSE_TIMEOUT", f"Gemini response timed out after {timeout_s}s", "increase --timeout"
                 )
             finally:
-                if page is not None:
+                if page is not None and resp_handler is not None and hasattr(page, "remove_listener"):
+                    with contextlib.suppress(Exception):
+                        page.remove_listener("response", resp_handler)
+                if page is not None and not keep_alive:
                     with contextlib.suppress(Exception):
                         await page.close()
                 with contextlib.suppress(Exception):
@@ -440,24 +448,21 @@ class PlaywrightBackend(GeminiBackend):
         async with async_playwright() as p:
             exe = resolve_browser_binary(browser_binary, p.chromium.executable_path)
             meta = ensure_cdp_browser(
-                profile_dir,
-                proxy_url=proxy_url,
-                timezone=timezone,
-                headed=headed,
-                browser_binary=exe,
-                extra_args=extra_args,
-                max_concurrency=max_concurrency,
-                password_store=password_store,
+                profile_dir, proxy_url=proxy_url, timezone=timezone, headed=headed,
+                browser_binary=exe, extra_args=extra_args,
+                max_concurrency=max_concurrency, password_store=password_store,
             )
             browser = await p.chromium.connect_over_cdp(meta.ws_url)
             try:
-                page = await self._prepare_page(browser, timezone, webrtc_js_patch=webrtc_js_patch)
+                page, _ = await self._acquire_page(
+                    browser, timezone, webrtc_js_patch=webrtc_js_patch, reuse_tab=keep_alive
+                )
                 await page.goto(GEMINI_APP_URL, wait_until="domcontentloaded", timeout=30000)
                 if await self._first_visible(page, self.selectors.sign_in_indicator, timeout_ms=1500) is not None:
                     return False
                 return await self._first_visible(page, self.selectors.composer, timeout_ms=5000) is not None
             finally:
-                if page is not None:
+                if page is not None and not keep_alive:
                     with contextlib.suppress(Exception):
                         await page.close()
                 with contextlib.suppress(Exception):
@@ -477,13 +482,7 @@ class PlaywrightBackend(GeminiBackend):
             async with async_playwright() as p:
                 exe = resolve_browser_binary(browser_binary, p.chromium.executable_path)
         await asyncio.to_thread(
-            launch_standalone_login,
-            profile_dir,
-            url=GEMINI_APP_URL,
-            proxy_url=proxy_url,
-            timezone=timezone,
-            timeout_s=timeout_s,
-            browser_binary=exe,
-            extra_args=extra_args,
-            password_store=password_store,
+            launch_standalone_login, profile_dir, url=GEMINI_APP_URL, proxy_url=proxy_url,
+            timezone=timezone, timeout_s=timeout_s, browser_binary=exe,
+            extra_args=extra_args, password_store=password_store,
         )

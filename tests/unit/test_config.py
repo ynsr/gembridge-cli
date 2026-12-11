@@ -154,6 +154,10 @@ def test_resolve_profile_dir_custom_and_state_dir(monkeypatch, tmp_path):
         "[profiles.bad]\ntype = \"free\"\nmax_concurrency = 4\n",
         "[profiles.bad]\ntype = \"free\"\nexpected_country = \"12\"\n",
         "[browser]\nunknown_key = true\n",
+        "[pacing]\nmin_delay_s = -1\n",
+        "[pacing]\ndaily_cap = -5\n",
+        "[pacing]\nmodel_cooldown_s = -0.1\n",
+        "[pacing]\nextra_field = true\n",
     ],
 )
 def test_range_validators_reject_out_of_bounds(monkeypatch, tmp_path, toml_body):
@@ -188,3 +192,7 @@ def test_expected_country_normalization_and_browser_config_defaults(monkeypatch,
     assert default_cfg.browser.keep_alive is True
     assert default_cfg.browser.webrtc_js_patch is False
     assert default_cfg.proxy.expected_country is None
+    assert default_cfg.pacing.min_delay_s == 5.0
+    assert default_cfg.pacing.daily_cap == 50
+    assert default_cfg.pacing.model_cooldown_s == 0.0
+    assert default_cfg.pacing.wait_for_delay is True

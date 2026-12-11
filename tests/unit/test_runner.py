@@ -10,9 +10,10 @@ import pytest
 
 from gemdelegate.backend import FakeBackend
 from gemdelegate.config import Config, ProfileConfig
-from gemdelegate.errors import EXIT_PARTIAL, GemdelegateError
+from gemdelegate.errors import EXIT_PARTIAL, EXIT_RATE_LIMITED, GemdelegateError
 from gemdelegate.locking import active_slot_count
 from gemdelegate.runner import execute_ask, execute_status, resolve_model
+from gemdelegate.safety import read_halt_state
 
 
 def _start_socks5_ok():
@@ -58,6 +59,7 @@ def test_execute_ask_streams_and_promotes_partial_error_to_exit_4(monkeypatch, t
             profiles={"free-1": ProfileConfig(type="free", user_data_dir=str(pdir))},
         )
         cfg.proxy.url = f"socks5://127.0.0.1:{port}"
+        cfg.pacing.min_delay_s = 0.0
         tz_t = httpx.MockTransport(
             lambda req: httpx.Response(200, json={"ip": "1.2.3.4", "timezone": "America/New_York"})
         )
@@ -171,6 +173,7 @@ def test_execute_status_returns_profile_state(monkeypatch, tmp_path):
             profiles={"paid-1": ProfileConfig(type="paid", max_concurrency=2, user_data_dir=str(paid_dir))},
         )
         cfg.proxy.url = f"socks5://127.0.0.1:{port}"
+        cfg.pacing.min_delay_s = 0.0
         tz_t = httpx.MockTransport(
             lambda req: httpx.Response(200, json={"ip": "5.6.7.8", "timezone": "America/New_York"})
         )
@@ -184,6 +187,39 @@ def test_execute_status_returns_profile_state(monkeypatch, tmp_path):
         assert st.authenticated is True
         assert st.active_slots == 0
         assert st.max_concurrency == 2
+    finally:
+        stop.set()
+        t.join(timeout=1.0)
+
+
+def test_execute_ask_enforces_pacing_daily_cap_without_halting(monkeypatch, tmp_path):
+    monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
+    port, t, stop = _start_socks5_ok()
+    try:
+        pdir = tmp_path / "data" / "profiles" / "paced"
+        cfg = Config(
+            default_profile="paced",
+            profiles={"paced": ProfileConfig(type="paid", user_data_dir=str(pdir))},
+        )
+        cfg.proxy.url = f"socks5://127.0.0.1:{port}"
+        cfg.pacing.min_delay_s = 0.0
+        cfg.pacing.daily_cap = 1
+        tz_t = httpx.MockTransport(
+            lambda req: httpx.Response(200, json={"ip": "1.2.3.4", "timezone": "America/New_York"})
+        )
+
+        fb = FakeBackend(chunks=["ok"])
+        res = execute_ask(cfg, prompt_arg="first", cwd=tmp_path, backend=fb, geoip_transport=tz_t)
+        assert res.response == "ok"
+        assert len(fb.calls) == 1
+
+        # Second call hits daily cap -> RATE_LIMITED (exit 6), backend not invoked, profile NOT halted
+        with pytest.raises(GemdelegateError) as exc_info:
+            execute_ask(cfg, prompt_arg="second", cwd=tmp_path, backend=fb, geoip_transport=tz_t)
+        assert exc_info.value.code == "RATE_LIMITED"
+        assert exc_info.value.exit_code == EXIT_RATE_LIMITED
+        assert len(fb.calls) == 1
+        assert read_halt_state(pdir) is None
     finally:
         stop.set()
         t.join(timeout=1.0)

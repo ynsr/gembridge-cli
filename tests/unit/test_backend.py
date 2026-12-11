@@ -407,37 +407,86 @@ def test_ensure_cdp_browser_redacted_reuse_and_dead_endpoint_respawn(monkeypatch
     assert len(spawn_calls) == 2
 
 
-def test_prepare_page_webrtc_js_patch_toggle():
+def test_acquire_page_single_tab_reuse_and_webrtc_toggle():
     from gemdelegate.backend import PlaywrightBackend
 
-    init_scripts: list[str] = []
     cdp_calls: list[tuple[str, dict[str, str]]] = []
+    new_page_calls = 0
 
     class _FakeCDP:
         async def send(self, method: str, params: dict[str, str]) -> None:
             cdp_calls.append((method, params))
 
     class _FakePage:
+        def __init__(self, url: str = "about:blank", *, closed: bool = False) -> None:
+            self.url = url
+            self._closed = closed
+            self.init_scripts: list[str] = []
+
+        def is_closed(self) -> bool:
+            return self._closed
+
         async def add_init_script(self, script: str) -> None:
-            init_scripts.append(script)
+            self.init_scripts.append(script)
 
     class _FakeCtx:
+        def __init__(self, pages: list[_FakePage]) -> None:
+            self.pages = pages
+
         async def new_page(self) -> _FakePage:
-            return _FakePage()
+            nonlocal new_page_calls
+            new_page_calls += 1
+            p = _FakePage("about:blank")
+            self.pages.append(p)
+            return p
 
         async def new_cdp_session(self, page: object) -> _FakeCDP:
             return _FakeCDP()
 
     class _FakeBrowser:
-        contexts = [_FakeCtx()]
+        def __init__(self, pages: list[_FakePage]) -> None:
+            self.contexts = [_FakeCtx(pages)]
 
     be = PlaywrightBackend()
-    asyncio.run(be._prepare_page(_FakeBrowser(), "America/New_York"))
-    assert init_scripts == []
+
+    # 1. Existing Gemini tab is preferred over about:blank and other tabs
+    other = _FakePage("https://example.com/")
+    blank = _FakePage("about:blank")
+    gemini = _FakePage("https://gemini.google.com/app/abc")
+    browser = _FakeBrowser([other, blank, gemini])
+
+    page, created = asyncio.run(
+        be._acquire_page(browser, "America/New_York", webrtc_js_patch=True, reuse_tab=True)
+    )
+    assert page is gemini
+    assert created is False
+    assert new_page_calls == 0
+    assert gemini.init_scripts == [WEBRTC_DISABLE_INIT_SCRIPT]
     assert cdp_calls == [("Emulation.setTimezoneOverride", {"timezoneId": "America/New_York"})]
 
-    asyncio.run(be._prepare_page(_FakeBrowser(), "America/New_York", webrtc_js_patch=True))
-    assert init_scripts == [WEBRTC_DISABLE_INIT_SCRIPT]
+    # 2. Re-acquiring the same page does NOT duplicate add_init_script or TZ override
+    page2, created2 = asyncio.run(
+        be._acquire_page(browser, "America/New_York", webrtc_js_patch=True, reuse_tab=True)
+    )
+    assert page2 is gemini
+    assert created2 is False
+    assert len(gemini.init_scripts) == 1
+    assert len(cdp_calls) == 1
+
+    # 3. Falls back to about:blank when no open Gemini tab exists (ignoring closed tabs)
+    closed_gemini = _FakePage("https://gemini.google.com/app/old", closed=True)
+    blank2 = _FakePage("about:blank")
+    browser2 = _FakeBrowser([closed_gemini, blank2])
+    page3, created3 = asyncio.run(be._acquire_page(browser2, "UTC", webrtc_js_patch=False, reuse_tab=True))
+    assert page3 is blank2
+    assert created3 is False
+    assert blank2.init_scripts == []
+
+    # 4. Creates a new page when reuse_tab=False
+    page4, created4 = asyncio.run(be._acquire_page(browser, "UTC", webrtc_js_patch=False, reuse_tab=False))
+    assert created4 is True
+    assert page4 is not gemini
+    assert new_page_calls == 1
 
 
 def test_probe_auth_respects_keep_alive(monkeypatch, tmp_path):
@@ -449,13 +498,14 @@ def test_probe_auth_respects_keep_alive(monkeypatch, tmp_path):
 
     shutdown_calls: list[tuple[object, int]] = []
     ensure_headed: list[bool] = []
+    page_closes: list[bool] = []
 
     class _FakePage:
         async def goto(self, *a: object, **kw: object) -> None:
             return None
 
         async def close(self) -> None:
-            return None
+            page_closes.append(True)
 
     class _FakeBrowser:
         async def close(self) -> None:
@@ -488,13 +538,13 @@ def test_probe_auth_respects_keep_alive(monkeypatch, tmp_path):
 
     be = be_mod.PlaywrightBackend()
 
-    async def _fake_prepare(browser, tz, *, webrtc_js_patch=False):
-        return _FakePage()
+    async def _fake_acquire(browser, tz, *, webrtc_js_patch=False, reuse_tab=True):
+        return _FakePage(), False
 
     async def _fake_first_visible(page, selectors, timeout_ms=3000):
         return None if selectors == be.selectors.sign_in_indicator else object()
 
-    monkeypatch.setattr(be, "_prepare_page", _fake_prepare)
+    monkeypatch.setattr(be, "_acquire_page", _fake_acquire)
     monkeypatch.setattr(be, "_first_visible", _fake_first_visible)
     monkeypatch.setattr(be, "shutdown_if_idle", lambda pdir, mc: shutdown_calls.append((pdir, mc)))
 
@@ -510,6 +560,7 @@ def test_probe_auth_respects_keep_alive(monkeypatch, tmp_path):
     )
     assert ok_keep is True
     assert shutdown_calls == []
+    assert page_closes == []
     assert ensure_headed == [True]
 
     ok_stop = asyncio.run(
@@ -524,4 +575,151 @@ def test_probe_auth_respects_keep_alive(monkeypatch, tmp_path):
     )
     assert ok_stop is True
     assert len(shutdown_calls) == 1
+    assert len(page_closes) == 1
     assert ensure_headed == [True, False]
+
+
+def test_ask_keeps_reused_tab_open_when_keep_alive(monkeypatch, tmp_path):
+    import sys
+    import types
+
+    import gemdelegate.backend as be_mod
+    from gemdelegate.locking import BrowserMetadata
+
+    page_closes: list[bool] = []
+    browser_closes: list[bool] = []
+
+    class _FakeRespLoc:
+        def __init__(self, texts: list[str]) -> None:
+            self._texts = texts
+
+        async def count(self) -> int:
+            return len(self._texts)
+
+        def nth(self, idx: int) -> _FakeRespLoc:
+            return self
+
+        async def inner_text(self) -> str:
+            return self._texts[-1]
+
+    class _FakeComposer:
+        def __init__(self, responses: list[str]) -> None:
+            self._responses = responses
+
+        async def click(self) -> None:
+            return None
+
+        async def fill(self, text: str) -> None:
+            self._responses.append("Gemini reply")
+
+        async def press(self, key: str) -> None:
+            return None
+
+    class _FakePage:
+        def __init__(self) -> None:
+            self.url = "https://gemini.google.com/app/tab1"
+            self.responses: list[str] = []
+
+        async def goto(self, *a: object, **kw: object) -> None:
+            return None
+
+        def locator(self, sel: str) -> _FakeRespLoc:
+            return _FakeRespLoc(self.responses)
+
+        async def close(self) -> None:
+            page_closes.append(True)
+
+    class _FakeBrowser:
+        async def close(self) -> None:
+            browser_closes.append(True)
+
+    class _FakeChromium:
+        executable_path = "/fake/chrome"
+
+        async def connect_over_cdp(self, ws_url: str) -> _FakeBrowser:
+            return _FakeBrowser()
+
+    class _FakePW:
+        chromium = _FakeChromium()
+
+        async def __aenter__(self) -> _FakePW:
+            return self
+
+        async def __aexit__(self, *a: object) -> None:
+            return None
+
+    fake_mod = types.ModuleType("playwright.async_api")
+    fake_mod.async_playwright = lambda: _FakePW()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "playwright.async_api", fake_mod)
+    monkeypatch.setattr(
+        be_mod,
+        "ensure_cdp_browser",
+        lambda pdir, **kw: BrowserMetadata(
+            pid=1, ws_url="ws://127.0.0.1:9222/1", proxy_url="socks5://127.0.0.1:1", timezone="UTC"
+        ),
+    )
+
+    be = be_mod.PlaywrightBackend()
+    shared_page = _FakePage()
+
+    async def _fake_acquire(browser, tz, *, webrtc_js_patch=False, reuse_tab=True):
+        return shared_page, False
+
+    async def _fake_noop(*a: object, **kw: object) -> str:
+        return "side@example.com"
+
+    async def _fake_first_visible(page, selectors, timeout_ms=3000):
+        if selectors == be.selectors.composer:
+            return _FakeComposer(shared_page.responses)
+        return None
+
+    async def _fake_any_visible(page, selectors):
+        return False
+
+    monkeypatch.setattr(be, "_acquire_page", _fake_acquire)
+    monkeypatch.setattr(be, "_check_page_state", _fake_noop)
+    monkeypatch.setattr(be, "_verify_page_identity", _fake_noop)
+    monkeypatch.setattr(be, "_first_visible", _fake_first_visible)
+    monkeypatch.setattr(be, "_any_visible_now", _fake_any_visible)
+
+    # keep_alive=True -> tab is NOT closed, CDP connection IS closed
+    res = asyncio.run(
+        be.ask(
+            prompt="hello",
+            profile_dir=tmp_path,
+            proxy_url="socks5://127.0.0.1:1",
+            timezone="UTC",
+            model=None,
+            chat_url=None,
+            timeout_s=5.0,
+            poll_interval_ms=10,
+            settle_ms=0,
+            headed=True,
+            max_concurrency=1,
+            keep_alive=True,
+        )
+    )
+    assert res.response == "Gemini reply"
+    assert page_closes == []
+    assert len(browser_closes) == 1
+
+    # keep_alive=False -> tab IS closed
+    res2 = asyncio.run(
+        be.ask(
+            prompt="hello again",
+            profile_dir=tmp_path,
+            proxy_url="socks5://127.0.0.1:1",
+            timezone="UTC",
+            model=None,
+            chat_url=None,
+            timeout_s=5.0,
+            poll_interval_ms=10,
+            settle_ms=0,
+            headed=True,
+            max_concurrency=1,
+            keep_alive=False,
+        )
+    )
+    assert res2.response == "Gemini reply"
+    assert len(page_closes) == 1
+    assert len(browser_closes) == 2
