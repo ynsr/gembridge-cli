@@ -18,7 +18,7 @@ import httpx
 from .acceptance import build_acceptance_retry_prompt, run_acceptance_commands
 from .approvals import ApprovalTracker
 from .backend import AskResponse, GeminiBackend, PlaywrightBackend
-from .config import ApprovalMode, Config, ProfileConfig
+from .config import ApprovalMode, Config, ProfileConfig, TypingMode
 from .errors import GemdelegateError
 from .locking import active_slot_count
 from .model_match import DEFAULT_FALLBACK_MODEL, excerpt_text
@@ -374,9 +374,11 @@ def execute_ask(
             if saved.mentioned_app and saved.mentioned_app.strip().lower() == expected_mention.lower():
                 include_mention = False
 
+        effective_typing_mode: TypingMode = "insert" if use_mcp else cfg.limits.typing_mode
         be = backend or PlaywrightBackend(
             cfg.selectors,
-            ui_click_delay_ms=cfg.limits.ui_click_delay_ms,
+            pace_after_click_s=cfg.limits.pace_after_click_s,
+            typing_mode=effective_typing_mode,
             type_delay_ms=cfg.limits.type_delay_ms,
         )
         tracker = ApprovalTracker(cfg.approvals, cli_override=approval_mode)

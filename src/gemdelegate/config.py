@@ -19,6 +19,7 @@ ProfileType = Literal["free", "paid"]
 TimezoneMode = Literal["strict", "auto"]
 PasswordStore = Literal["basic", "auto"]
 ApprovalMode = Literal["always_allow", "allow_once", "manual"]
+TypingMode = Literal["insert", "typed"]
 
 _PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
@@ -103,14 +104,22 @@ class LimitsConfig(pydantic.BaseModel):
     poll_interval_ms: int = 150
     settle_ms: int = 2500
     login_timeout_s: int = 600
-    ui_click_delay_ms: int = 2500
+    pace_after_click_s: float = 2.0
+    typing_mode: TypingMode = "insert"
     type_delay_ms: int = 45
 
-    @pydantic.field_validator("ui_click_delay_ms", "type_delay_ms")
+    @pydantic.field_validator("pace_after_click_s")
     @classmethod
-    def _non_negative_ui_delays(cls, v: int) -> int:
+    def _non_negative_pace_after_click(cls, v: float) -> float:
         if v < 0:
-            raise ValueError("UI delay must be >= 0")
+            raise ValueError("pace_after_click_s must be >= 0")
+        return v
+
+    @pydantic.field_validator("type_delay_ms")
+    @classmethod
+    def _non_negative_type_delay(cls, v: int) -> int:
+        if v < 0:
+            raise ValueError("type_delay_ms must be >= 0")
         return v
 
 

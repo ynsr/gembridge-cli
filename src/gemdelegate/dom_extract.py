@@ -323,7 +323,7 @@ async def ensure_task_mode(
     required: bool = True,
     verify_timeout_s: float = 2.0,
     verify_poll_s: float = 0.1,
-    click_delay_ms: int = 0,
+    pace_after_click_s: float = 0.0,
     sleep_fn: Any = None,
 ) -> bool:
     """Ensure Gemini Web is in Task mode (not Chat mode) before sending a prompt; fail closed when required."""
@@ -344,8 +344,9 @@ async def ensure_task_mode(
         return False
     if await is_mode_toggle_active(btn):
         return True
-    if click_delay_ms > 0:
-        await _sleep(click_delay_ms / 1000.0)
+    if hasattr(btn, "wait_for"):
+        with contextlib.suppress(Exception):
+            await btn.wait_for(state="visible", timeout=3000)
     try:
         try:
             await btn.click(timeout=2000)
@@ -359,6 +360,8 @@ async def ensure_task_mode(
                 "verify Task mode in the headed window or override selectors.task_mode_button in config.toml",
             ) from exc
         return False
+    if pace_after_click_s > 0:
+        await _sleep(pace_after_click_s)
     refresh_ms = max(400, len(selectors) * 80)
     deadline = time.monotonic() + max(verify_timeout_s, 0.0)
     while True:

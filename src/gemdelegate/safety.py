@@ -22,6 +22,7 @@ HALT_ERROR_CODES: frozenset[str] = frozenset(
         "ACCOUNT_MISMATCH",
         "TOS_REQUIRED",
         "UNRECOGNIZED_CARD",
+        "UNKNOWN_DIALOG",
         "RATE_LIMITED",
     }
 )

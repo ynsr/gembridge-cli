@@ -9,6 +9,7 @@ import sys
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NamedTuple
 from urllib.parse import urlparse
@@ -19,7 +20,7 @@ from .browser_cdp import build_chromium_args as build_chromium_args
 from .browser_cdp import close_profile_browser as _close_profile_browser
 from .browser_cdp import ensure_cdp_browser, launch_standalone_login, resolve_browser_binary, shutdown_idle_browser
 from .browser_cdp import patch_webrtc_preferences as patch_webrtc_preferences
-from .config import SelectorsConfig
+from .config import SelectorsConfig, TypingMode
 from .dom_extract import ensure_task_mode, read_new_response, snapshot_responses
 from .dom_inspect import IDENTITY_SELECTORS, dump_page_dom
 from .errors import GemdelegateError
@@ -35,6 +36,38 @@ from .selectors import SelectorSet, build_selectors
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 
 GEMINI_APP_URL = "https://gemini.google.com/app"
+
+_CONSENT_TERMS_MARKERS: tuple[str, ...] = (
+    "terms of service",
+    "privacy policy",
+    "i agree",
+    "accept all",
+    "consent",
+)
+_PURCHASE_MARKERS: tuple[str, ...] = (
+    "checkout",
+    "payment method",
+    "credit card",
+    "billing address",
+    "complete purchase",
+    "confirm purchase",
+)
+
+
+@dataclass(frozen=True)
+class KnownDismissDialog:
+    name: str
+    required_markers: tuple[str, ...]
+    dismiss_button_text: str
+
+
+KNOWN_DISMISS_DIALOGS: tuple[KnownDismissDialog, ...] = (
+    KnownDismissDialog(
+        name="gemini_unlock_4_neon",
+        required_markers=("unlock 4 neon", "not now"),
+        dismiss_button_text="Not now",
+    ),
+)
 
 WEBRTC_DISABLE_INIT_SCRIPT = """
 (() => {
@@ -184,27 +217,49 @@ class PlaywrightBackend(GeminiBackend):
         self,
         selector_overrides: SelectorsConfig | None = None,
         *,
-        ui_click_delay_ms: int = 0,
-        type_delay_ms: int = 0,
+        pace_after_click_s: float = 0.0,
+        typing_mode: TypingMode = "insert",
+        type_delay_ms: int = 45,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self.selectors: SelectorSet = build_selectors(selector_overrides)
-        self.ui_click_delay_ms = max(0, int(ui_click_delay_ms))
+        self.pace_after_click_s = max(0.0, float(pace_after_click_s))
+        self.typing_mode: TypingMode = typing_mode
         self.type_delay_ms = max(0, int(type_delay_ms))
         self._sleep_fn = sleep_fn
 
-    async def _pause_before_click(self) -> None:
-        if self.ui_click_delay_ms > 0:
-            await self._sleep_fn(self.ui_click_delay_ms / 1000.0)
+    async def _wait_actionable(self, loc: Any, timeout_ms: int = 3000) -> None:
+        if hasattr(loc, "wait_for"):
+            with contextlib.suppress(Exception):
+                await loc.wait_for(state="visible", timeout=timeout_ms)
+        if hasattr(loc, "is_enabled"):
+            deadline = time.monotonic() + max(timeout_ms, 0) / 1000.0
+            while time.monotonic() < deadline:
+                with contextlib.suppress(Exception):
+                    if await loc.is_enabled():
+                        return
+                await asyncio.sleep(0.05)
 
-    async def _type_prompt(self, composer: Any, text: str) -> None:
-        if self.type_delay_ms > 0 and hasattr(composer, "press_sequentially"):
+    async def _pace_after_click(self) -> None:
+        if self.pace_after_click_s > 0:
+            await self._sleep_fn(self.pace_after_click_s)
+
+    async def _click_and_pace(self, loc: Any) -> None:
+        await self._wait_actionable(loc)
+        await loc.click()
+        await self._pace_after_click()
+
+    async def _input_prompt(self, page: Any, composer: Any, text: str) -> None:
+        if self.typing_mode == "typed" and self.type_delay_ms > 0 and hasattr(composer, "press_sequentially"):
             lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
             for idx, line in enumerate(lines):
                 if line:
                     await composer.press_sequentially(line, delay=self.type_delay_ms)
                 if idx < len(lines) - 1:
                     await composer.press("Shift+Enter")
+            return
+        if hasattr(page, "keyboard") and hasattr(page.keyboard, "insert_text"):
+            await page.keyboard.insert_text(text)
             return
         await composer.fill(text)
 
@@ -344,46 +399,66 @@ class PlaywrightBackend(GeminiBackend):
                 return False
         return True
 
-    async def _dismiss_upgrade_dialog(self, page: Any) -> bool:
-        """Detect and dismiss a Gemini model-upgrade/upsell modal if visible; return True when dismissed."""
+    async def _handle_known_or_unknown_dialogs(self, page: Any) -> bool:
+        """Dismiss only known fixtures; halt (NEEDS_HUMAN) without clicking on unknown/consent/purchase dialogs."""
         dialog_selectors = ("mat-dialog-container", '[role="dialog"]')
-        dismiss_selectors = (
-            'button:has-text("Not now")',
-            'button:has-text("Close")',
-            'button:has-text("Dismiss")',
-            'button[aria-label*="Close"]',
-        )
         for sel in dialog_selectors:
-            with contextlib.suppress(Exception):
-                dialogs = page.locator(sel)
-                for i in range(await dialogs.count()):
-                    dlg = dialogs.nth(i)
-                    if hasattr(dlg, "is_visible") and not await dlg.is_visible():
+            dialogs = page.locator(sel)
+            if not (hasattr(dialogs, "count") and hasattr(dialogs, "nth")):
+                continue
+            try:
+                count = await dialogs.count()
+            except Exception:
+                continue
+            for i in range(count):
+                dlg = dialogs.nth(i)
+                if not hasattr(dlg, "is_visible"):
+                    continue
+                with contextlib.suppress(Exception):
+                    if not await dlg.is_visible():
                         continue
-                    text = ""
+                text = ""
+                with contextlib.suppress(Exception):
+                    text = str(await dlg.inner_text())
+                lower = " ".join(text.lower().split())
+                if not lower:
+                    continue
+                # Skip MCP approval cards — handled by approvals.py
+                if "let gemini use" in lower or ("always allow" in lower and "allow once" in lower):
+                    continue
+                if any(marker in lower for marker in _CONSENT_TERMS_MARKERS):
+                    raise GemdelegateError(
+                        "TOS_REQUIRED",
+                        f"consent or terms dialog detected; refusing to click: {text.strip()[:160]!r}",
+                        "inspect headed browser and run `gmd profile resume <name>`",
+                    )
+                if any(marker in lower for marker in _PURCHASE_MARKERS):
+                    raise GemdelegateError(
+                        "UNKNOWN_DIALOG",
+                        f"purchase or checkout dialog detected; refusing to click: {text.strip()[:160]!r}",
+                        "inspect headed browser and run `gmd profile resume <name>`",
+                    )
+                for fixture in KNOWN_DISMISS_DIALOGS:
+                    if not all(marker in lower for marker in fixture.required_markers):
+                        continue
+                    btns = dlg.locator("button")
                     with contextlib.suppress(Exception):
-                        text = str(await dlg.inner_text()).lower()
-                    if "upgrade" not in text and "unlock" not in text:
-                        continue
-                    clicked = False
-                    for btn_sel in dismiss_selectors:
-                        with contextlib.suppress(Exception):
-                            btns = dlg.locator(btn_sel)
-                            for j in range(await btns.count()):
-                                btn = btns.nth(j)
-                                if hasattr(btn, "is_visible") and not await btn.is_visible():
-                                    continue
-                                await self._pause_before_click()
-                                await btn.click()
-                                clicked = True
-                                break
-                        if clicked:
-                            break
-                    if not clicked and hasattr(page, "keyboard"):
-                        with contextlib.suppress(Exception):
-                            await self._pause_before_click()
-                            await page.keyboard.press("Escape")
-                    return True
+                        btn_count = await btns.count()
+                        for j in range(btn_count):
+                            btn = btns.nth(j)
+                            if hasattr(btn, "is_visible") and not await btn.is_visible():
+                                continue
+                            lbl = ""
+                            with contextlib.suppress(Exception):
+                                lbl = " ".join(str(await btn.inner_text()).split())
+                            if lbl.lower() == fixture.dismiss_button_text.lower():
+                                await self._click_and_pace(btn)
+                                return True
+                raise GemdelegateError(
+                    "UNKNOWN_DIALOG",
+                    f"unknown dialog detected; refusing to click: {text.strip()[:160]!r}",
+                    "inspect headed browser and run `gmd profile resume <name>`",
+                )
         return False
 
     async def _select_model(
@@ -399,8 +474,7 @@ class PlaywrightBackend(GeminiBackend):
                 raise GemdelegateError(
                     "GATE_MISMATCH", "could not locate Gemini model picker", "check selectors config"
                 )
-            await self._pause_before_click()
-            await btn.click()
+            await self._click_and_pace(btn)
             await self._first_visible(page, self.selectors.model_option, timeout_ms=3000)
             collected: list[tuple[Any, str, str, bool]] = []
             available: list[tuple[str, bool]] = []
@@ -434,12 +508,11 @@ class PlaywrightBackend(GeminiBackend):
                     "pass a valid --model/--web-model or omit to use Gemini's default",
                 )
             chosen_item, chosen_short, chosen_full, _ = collected[matched_idx]
-            await self._pause_before_click()
-            await chosen_item.click()
+            await self._click_and_pace(chosen_item)
             deadline, label = time.monotonic() + max(verify_timeout_s, 0.0), ""
             upgraded_gated = False
             while True:
-                if await self._dismiss_upgrade_dialog(page):
+                if await self._handle_known_or_unknown_dialogs(page):
                     excluded_labels.add(chosen_full)
                     upgraded_gated = True
                     break
@@ -529,6 +602,7 @@ class PlaywrightBackend(GeminiBackend):
                     await page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
                 await self._check_page_state(page, http_statuses)
                 await self._verify_page_identity(page, profile_dir, forbidden_emails_sha256)
+                await self._handle_known_or_unknown_dialogs(page)
 
                 composer = await self._first_visible(page, self.selectors.composer, timeout_ms=10000)
                 if composer is None:
@@ -542,7 +616,7 @@ class PlaywrightBackend(GeminiBackend):
                     self.selectors.task_mode_button,
                     first_visible=self._first_visible,
                     required=chat_url is None and not is_continuation,
-                    click_delay_ms=self.ui_click_delay_ms,
+                    pace_after_click_s=self.pace_after_click_s,
                     sleep_fn=self._sleep_fn,
                 )
                 composer = await self._first_visible(page, self.selectors.composer, timeout_ms=5000) or composer
@@ -551,16 +625,14 @@ class PlaywrightBackend(GeminiBackend):
 
                 before_count, _before_last_fp = await snapshot_responses(page, self.selectors.response_container)
 
-                await self._pause_before_click()
-                await composer.click()
-                await self._type_prompt(composer, prompt)
+                await self._click_and_pace(composer)
+                await self._input_prompt(page, composer, prompt)
                 send_btn = await self._first_visible(page, self.selectors.send_button, timeout_ms=3000)
                 if send_btn is not None:
-                    await self._pause_before_click()
-                    await send_btn.click()
+                    await self._click_and_pace(send_btn)
                 else:
-                    await self._pause_before_click()
                     await composer.press("Enter")
+                    await self._pace_after_click()
 
                 deadline = time.monotonic() + timeout_s
                 emitted = ""
@@ -610,18 +682,16 @@ class PlaywrightBackend(GeminiBackend):
                                         response=pre_nudge_reply.strip(), model=model, chat_url=page.url
                                     )
                                 before_count, _ = await snapshot_responses(page, self.selectors.response_container)
-                                await self._pause_before_click()
-                                await nudge_composer.click()
-                                await self._type_prompt(nudge_composer, nudge_prompt)
+                                await self._click_and_pace(nudge_composer)
+                                await self._input_prompt(page, nudge_composer, nudge_prompt)
                                 nudge_send = await self._first_visible(
                                     page, self.selectors.send_button, timeout_ms=3000
                                 )
                                 if nudge_send is not None:
-                                    await self._pause_before_click()
-                                    await nudge_send.click()
+                                    await self._click_and_pace(nudge_send)
                                 else:
-                                    await self._pause_before_click()
                                     await nudge_composer.press("Enter")
+                                    await self._pace_after_click()
                                 nudged = True
                                 stability.reset()
                                 emitted = ""
