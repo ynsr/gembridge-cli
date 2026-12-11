@@ -35,4 +35,7 @@ if command -v cli-hub &>/dev/null; then
     done
 fi
 
+# ── Register gmd mcp-stdio in Antigravity mcp_config.json (best-effort) ──────
+gmd setup || true
+
 echo "==> Done. Try: gmd --help  (or: gemdelegate --help)"

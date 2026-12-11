@@ -11,23 +11,24 @@
 
 ## 1. Register `gmd mcp-stdio` in GemBridge (`/ui`)
 
-1. Start `GemBridge` locally and confirm its health endpoint responds:
+1. Register `"gmd"` in Antigravity's `~/.gemini/config/mcp_config.json` (also run automatically by `./install.sh`):
+   ```bash
+   gmd setup
+   ```
+   *(Idempotent: preserves existing servers and sets `"disabled": true` by default so Antigravity does not spawn `gmd mcp-stdio`, while GemBridge's **Scan local MCPs** still discovers it. Pass `--enable-in-antigravity` to set `"disabled": false`.)*
+2. Start `GemBridge` locally and confirm its health endpoint responds:
    ```bash
    curl -fsS http://127.0.0.1:8787/health
    ```
-2. Open the `GemBridge` Web UI in your browser:
+3. Open the `GemBridge` Web UI in your browser:
    ```text
    http://127.0.0.1:8787/ui
    ```
-3. Navigate to **Local MCP Hub** and select **Direct** mode (so Gemini sees tools directly as `gmd__get_pending_task` and `gmd__report_task_done`).
-4. Add a new stdio server entry:
-   - **Server name:** `gmd`
-   - **Command:** `gmd` (or `/path/to/.venv/bin/gmd` if `gmd` is not on `GemBridge`'s `PATH`)
-   - **Args:** `["mcp-stdio"]`
-   - **Environment:** inherit default environment (or set `GEMDELEGATE_STATE_DIR` if customized so `gmd` and `gmd mcp-stdio` share the same task directory).
+4. Navigate to **Local MCP Hub** → click **Scan local MCPs** → import `gmd` in **Direct** mode (so Gemini sees tools directly as `gmd__get_pending_task` and `gmd__report_task_done`).
 5. Save/reload the hub and verify the two tools appear:
    - `gmd__get_pending_task` (`readOnlyHint=true`, `destructiveHint=false`, `idempotentHint=false`, `openWorldHint=false`)
    - `gmd__report_task_done` (`readOnlyHint=false`, `destructiveHint=false`, `idempotentHint=true`, `openWorldHint=false`)
+6. In Gemini Web (`@Gembridge` connected app settings), click **Sync schema**.
 
 > **Payload cap note:** `GemBridge` (`mcp_hub.py`) caps bridged stdio tool output at **48 KB per block / 64 KB total**. `gemdelegate` enforces a default `44,000`-byte prompt limit (`[mcp].max_prompt_bytes`) so claimed task payloads stay comfortably inside that limit.
 

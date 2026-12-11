@@ -99,6 +99,17 @@ def register_cli_help_catalog() -> None:
                 constraints="Stdio JSON-RPC 2.0 loop for GemBridge; logs to stderr only; 44 KB prompt cap.",
                 examples=("gmd mcp-stdio",),
             ),
+            "setup": HelpMeta(
+                summary="Register `gmd mcp-stdio` in Antigravity mcp_config.json for GemBridge Hub.",
+                panel="Management",
+                safety=("mutates-local", "idempotent"),
+                key_flags="--mcp-config, --command, --enable-in-antigravity, --json",
+                constraints=(
+                    "GemBridge Local MCP Hub requires explicit UI opt-in;"
+                    " setup writes mcp_config.json and probes /health."
+                ),
+                examples=("gmd setup", "gmd setup --json"),
+            ),
             "profile": HelpMeta(summary="Manage browser profiles.", panel="Management"),
             "browser": HelpMeta(summary="Inspect and stop long-lived profile browsers.", panel="Management"),
             "completions": HelpMeta(summary="Generate shell completion scripts.", panel="Management"),

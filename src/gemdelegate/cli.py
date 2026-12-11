@@ -46,6 +46,7 @@ from .pool import resolve_profile_for_status
 from .proxy import resolve_proxy_url, verify_proxy_running
 from .runner import AskResult, StatusResult, execute_ask, execute_status
 from .safety import read_identity_marker
+from .setup_mcp import run_setup
 from .timezone import resolve_expected_country, resolve_expected_timezone, verify_timezone
 
 
@@ -323,6 +324,49 @@ def schema_cmd(no_color: NoColor = False) -> None:
 def mcp_stdio_cmd() -> None:
     """Run the 2-tool stdio MCP server for GemBridge Local MCP Hub."""
     run_stdio_server()
+
+
+@app.command("setup")
+def setup_cmd(
+    mcp_config: Annotated[
+        Path | None,
+        typer.Option(
+            "--mcp-config",
+            help="Path to Antigravity mcp_config.json (default: ~/.gemini/config/mcp_config.json)",
+        ),
+    ] = None,
+    command: Annotated[
+        str | None,
+        typer.Option("--command", help="Override `gmd` binary path written to mcp_config.json"),
+    ] = None,
+    enable_in_antigravity: Annotated[
+        bool,
+        typer.Option("--enable-in-antigravity", help="Set disabled=false so Antigravity also loads gmd mcp-stdio"),
+    ] = False,
+    as_json: JsonFlag = False,
+    no_color: NoColor = False,
+) -> None:
+    """Register `gmd mcp-stdio` in Antigravity mcp_config.json for GemBridge MCP Hub discovery."""
+    cfg = load_config()
+    res = run_setup(
+        cfg,
+        mcp_config_path=mcp_config,
+        command=command,
+        enable_in_antigravity=enable_in_antigravity,
+    )
+    if as_json:
+        print(json.dumps(res, indent=2))
+        return
+    state = "updated" if res["changed"] else "already configured"
+    hub_tag = "reachable" if res["gembridge_reachable"] else "unreachable"
+    print(
+        f"Antigravity MCP config: {res['mcp_config_path']}"
+        f" ({state}; server='gmd', disabled={res['disabled_in_antigravity']})"
+    )
+    print(f"GemBridge hub:          {hub_tag} ({res['gembridge_detail']})")
+    print("Next steps (GemBridge requires explicit local opt-in via UI):")
+    for idx, step in enumerate(res["next_steps"], 1):
+        print(f"  {idx}. {step}")
 
 
 @completions_app.command("show")
