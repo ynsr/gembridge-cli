@@ -73,16 +73,7 @@ def emit_stream_done(
     out = stdout or sys.stdout
     err = stderr or sys.stderr
     if fmt == "jsonl":
-        payload = {
-            "type": "done",
-            "response": result.response,
-            "model": result.model,
-            "profile": result.profile,
-            "profile_type": result.profile_type,
-            "chat_url": result.chat_url,
-            "elapsed_ms": result.elapsed_ms,
-            "completed_at": result.completed_at,
-        }
+        payload = {"type": "done", **result._asdict()}
         out.write(json.dumps(payload) + "\n")
         out.flush()
     else:
@@ -107,10 +98,11 @@ def emit_ask_result(
     if fmt == "json":
         out.write(json.dumps(result._asdict(), indent=2) + "\n")
         return
+    display_text = result.summary or result.response
     if fmt == "markdown" and not no_color:
-        Console(file=out, no_color=no_color, highlight=False).print(Markdown(result.response))
+        Console(file=out, no_color=no_color, highlight=False).print(Markdown(display_text))
     else:
-        out.write(result.response.rstrip("\n") + "\n")
+        out.write(display_text.rstrip("\n") + "\n")
     if getattr(err, "isatty", lambda: False)():
         err.write(
             f"[profile={result.profile} model={result.model or 'default'}"

@@ -1,0 +1,161 @@
+"""Unit tests for task_queue.py (lifecycle, replay protection, TTL, caps, path mapping, health)."""
+
+from __future__ import annotations
+
+import stat
+
+import httpx
+import pytest
+
+from gemdelegate.errors import GemdelegateError
+from gemdelegate.task_queue import (
+    MAX_REPORT_SUMMARY_BYTES,
+    build_wakeup_prompt,
+    check_gembridge_health,
+    claim_task,
+    enqueue_task,
+    map_repo_to_gembridge_path,
+    read_task_report,
+    report_task_done,
+)
+
+
+def test_enqueue_claim_report_lifecycle_and_permissions(tmp_path):
+    projects = tmp_path / "projects"
+    repo = projects / "personal" / "gembridge-cli"
+    repo.mkdir(parents=True)
+
+    rec = enqueue_task(
+        "Fix bug #42",
+        repo_path=repo,
+        workspace_roots={"": str(projects), "@dev": str(tmp_path / "dev")},
+        ttl_s=600,
+        now=1000.0,
+    )
+    assert rec.status == "pending"
+    assert rec.workspace_matched is True
+    assert rec.workspace_hint == "personal/gembridge-cli"
+    assert read_task_report(rec.task_id) is None
+
+    task_dir = tmp_path / "state" / "tasks"
+    task_file = task_dir / f"{rec.task_id}.json"
+    assert stat.S_IMODE(task_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE(task_file.stat().st_mode) == 0o600
+
+    claimed = claim_task(rec.task_id, now=1010.0)
+    assert claimed.status == "claimed"
+    assert claimed.prompt == "Fix bug #42"
+
+    # Single-use claim: replay must be rejected
+    with pytest.raises(ValueError, match="already claimed"):
+        claim_task(rec.task_id, now=1011.0)
+
+    rep = report_task_done(
+        rec.task_id,
+        outcome="completed",
+        summary="Fixed bug #42",
+        changed_files=["src/foo.py"],
+        commands_run=["pytest -q"],
+        now=1020.0,
+    )
+    assert rep.outcome == "completed"
+    assert rep.summary == "Fixed bug #42"
+    assert rep.changed_files == ["src/foo.py"]
+    assert rep.commands_run == ["pytest -q"]
+
+    polled = read_task_report(rec.task_id)
+    assert polled is not None
+    assert polled.summary == "Fixed bug #42"
+
+    # Claiming after report must also be rejected
+    with pytest.raises(ValueError, match="already reported"):
+        claim_task(rec.task_id, now=1025.0)
+
+
+def test_task_ttl_expiry_and_missing_task(tmp_path):
+    rec = enqueue_task(
+        "Short lived",
+        repo_path=None,
+        workspace_roots={},
+        ttl_s=60,
+        now=2000.0,
+    )
+    with pytest.raises(ValueError, match="expired"):
+        claim_task(rec.task_id, now=2061.0)
+
+    with pytest.raises(ValueError, match="expired"):
+        report_task_done(rec.task_id, outcome="completed", summary="late", now=2061.0)
+
+    with pytest.raises(ValueError, match="not found"):
+        claim_task("deadbeef1234", now=2005.0)
+
+    assert read_task_report("../etc/passwd") is None
+
+
+def test_enqueue_prompt_size_cap_and_summary_truncation(tmp_path):
+    oversized = "x" * 44_001
+    with pytest.raises(GemdelegateError) as exc_info:
+        enqueue_task(
+            oversized,
+            repo_path=None,
+            workspace_roots={},
+            max_prompt_bytes=44_000,
+        )
+    assert exc_info.value.code == "INVALID_INPUT"
+
+    rec = enqueue_task("ok", repo_path=None, workspace_roots={}, now=3000.0)
+    huge_summary = "A" * (MAX_REPORT_SUMMARY_BYTES + 5000)
+    rep = report_task_done(rec.task_id, outcome="completed", summary=huge_summary, now=3001.0)
+    assert len(rep.summary.encode("utf-8")) <= MAX_REPORT_SUMMARY_BYTES
+    assert rep.summary.endswith("...[truncated]")
+
+
+def test_map_repo_to_gembridge_path_deepest_root_and_unmatched(tmp_path):
+    projects = tmp_path / "projects"
+    dev = tmp_path / "dev"
+    nested = projects / "nested"
+    for p in (projects / "app", dev / "svc", nested / "sub"):
+        p.mkdir(parents=True)
+
+    roots = {"": str(projects), "@dev": str(dev), "@nested": str(nested)}
+
+    assert map_repo_to_gembridge_path(projects, roots) == (".", True)
+    assert map_repo_to_gembridge_path(projects / "app", roots) == ("app", True)
+    assert map_repo_to_gembridge_path(dev, roots) == ("@dev", True)
+    assert map_repo_to_gembridge_path(dev / "svc", roots) == ("@dev/svc", True)
+    # Deepest root wins over parent root
+    assert map_repo_to_gembridge_path(nested / "sub", roots) == ("@nested/sub", True)
+
+    outside = tmp_path / "other"
+    outside.mkdir()
+    mapped, matched = map_repo_to_gembridge_path(outside, roots)
+    assert matched is False
+    assert mapped == str(outside.resolve())
+
+
+def test_wakeup_prompt_and_gembridge_health():
+    prompt = build_wakeup_prompt("abc12345", "@Gembridge")
+    assert "@Gembridge" in prompt
+    assert 'task_id="abc12345"' in prompt
+    assert "gmd__get_pending_task" in prompt
+    assert "gmd__report_task_done" in prompt
+
+    ok_t = httpx.MockTransport(lambda _req: httpx.Response(200, json={"status": "ok"}))
+    ok, detail = check_gembridge_health("http://127.0.0.1:8787/health", transport=ok_t)
+    assert ok is True
+    assert "200" in detail
+
+    bad_t = httpx.MockTransport(lambda _req: httpx.Response(503, text="down"))
+    ok_bad, detail_bad = check_gembridge_health("http://127.0.0.1:8787/health", transport=bad_t)
+    assert ok_bad is False
+    assert "503" in detail_bad
+
+    def _boom(_req):
+        raise httpx.ConnectError("connection refused")
+
+    err_ok, err_detail = check_gembridge_health(
+        "http://127.0.0.1:8787/health",
+        transport=httpx.MockTransport(_boom),
+    )
+    assert err_ok is False
+    assert "unreachable" in err_detail

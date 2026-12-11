@@ -16,12 +16,7 @@ from urllib.parse import urlparse
 from .browser_cdp import BASE_LAUNCH_ARGS as BASE_LAUNCH_ARGS
 from .browser_cdp import build_chromium_args as build_chromium_args
 from .browser_cdp import close_profile_browser as _close_profile_browser
-from .browser_cdp import (
-    ensure_cdp_browser,
-    launch_standalone_login,
-    resolve_browser_binary,
-    shutdown_idle_browser,
-)
+from .browser_cdp import ensure_cdp_browser, launch_standalone_login, resolve_browser_binary, shutdown_idle_browser
 from .browser_cdp import patch_webrtc_preferences as patch_webrtc_preferences
 from .config import SelectorsConfig
 from .dom_extract import read_new_response, snapshot_responses
@@ -65,7 +60,7 @@ class GeminiBackend(ABC):
         max_concurrency: int, browser_binary: str = "", extra_args: list[str] | None = None,
         password_store: str = "auto", forbidden_emails_sha256: list[str] | None = None,
         webrtc_js_patch: bool = False, keep_alive: bool = True,
-        on_delta: Callable[[str], None] | None = None,
+        on_delta: Callable[[str], None] | None = None, on_poll: Callable[[], AskResponse | None] | None = None,
     ) -> AskResponse: ...
 
     @abstractmethod
@@ -94,21 +89,15 @@ class FakeBackend(GeminiBackend):
     """Offline deterministic backend for unit and integration tests."""
 
     def __init__(
-        self,
-        *,
-        chunks: list[str] | None = None,
-        chat_url: str = "https://gemini.google.com/app/fake123",
-        authenticated: bool = True,
-        fail_after_chunks: GemdelegateError | None = None,
-        fail_before_stream: GemdelegateError | None = None,
+        self, *, chunks: list[str] | None = None, chat_url: str = "https://gemini.google.com/app/fake123",
+        authenticated: bool = True, fail_after_chunks: GemdelegateError | None = None,
+        fail_before_stream: GemdelegateError | None = None, on_ask: Callable[[str], None] | None = None,
     ) -> None:
         self.chunks = chunks if chunks is not None else ["Test response."]
-        self.chat_url = chat_url
-        self.authenticated = authenticated
-        self.fail_after_chunks = fail_after_chunks
-        self.fail_before_stream = fail_before_stream
-        self.closed_browser_calls = 0
-        self.shutdown_idle_calls = 0
+        self.chat_url, self.authenticated = chat_url, authenticated
+        self.fail_after_chunks, self.fail_before_stream = fail_after_chunks, fail_before_stream
+        self.on_ask = on_ask
+        self.closed_browser_calls = self.shutdown_idle_calls = 0
         self.calls: list[dict[str, Any]] = []
 
     async def ask(
@@ -117,7 +106,7 @@ class FakeBackend(GeminiBackend):
         max_concurrency: int, browser_binary: str = "", extra_args: list[str] | None = None,
         password_store: str = "auto", forbidden_emails_sha256: list[str] | None = None,
         webrtc_js_patch: bool = False, keep_alive: bool = True,
-        on_delta: Callable[[str], None] | None = None,
+        on_delta: Callable[[str], None] | None = None, on_poll: Callable[[], AskResponse | None] | None = None,
     ) -> AskResponse:
         self.calls.append({
             "prompt": prompt, "model": model, "proxy_url": proxy_url, "timezone": timezone,
@@ -127,6 +116,12 @@ class FakeBackend(GeminiBackend):
             raise self.fail_before_stream
         if not self.authenticated:
             raise GemdelegateError("LOGIN_REQUIRED", "session is not authenticated", "run `gemdelegate login`")
+        if self.on_ask is not None:
+            self.on_ask(prompt)
+        if on_poll is not None:
+            if (early := on_poll()) is not None:
+                c_url = early.chat_url or chat_url or self.chat_url
+                return AskResponse(response=early.response, model=early.model or model, chat_url=c_url)
         full: list[str] = []
         for chunk in self.chunks:
             full.append(chunk)
@@ -194,12 +189,7 @@ class PlaywrightBackend(GeminiBackend):
         return False
 
     async def _acquire_page(
-        self,
-        browser: Any,
-        timezone: str,
-        *,
-        webrtc_js_patch: bool = False,
-        reuse_tab: bool = True,
+        self, browser: Any, timezone: str, *, webrtc_js_patch: bool = False, reuse_tab: bool = True
     ) -> tuple[Any, bool]:
         ctx = browser.contexts[0] if browser.contexts else await browser.new_context()
         page: Any = None
@@ -290,10 +280,7 @@ class PlaywrightBackend(GeminiBackend):
         return sorted(found)
 
     async def _verify_page_identity(
-        self,
-        page: Any,
-        profile_dir: Path,
-        forbidden_emails_sha256: list[str] | None = None,
+        self, page: Any, profile_dir: Path, forbidden_emails_sha256: list[str] | None = None
     ) -> str:
         observed = await self._extract_account_emails(page)
         marker = read_identity_marker(profile_dir)
@@ -350,7 +337,7 @@ class PlaywrightBackend(GeminiBackend):
         max_concurrency: int, browser_binary: str = "", extra_args: list[str] | None = None,
         password_store: str = "auto", forbidden_emails_sha256: list[str] | None = None,
         webrtc_js_patch: bool = False, keep_alive: bool = True,
-        on_delta: Callable[[str], None] | None = None,
+        on_delta: Callable[[str], None] | None = None, on_poll: Callable[[], AskResponse | None] | None = None,
     ) -> AskResponse:
         from playwright.async_api import async_playwright
 
@@ -410,6 +397,10 @@ class PlaywrightBackend(GeminiBackend):
 
                 while time.monotonic() < deadline:
                     await self._check_page_state(page, http_statuses)
+                    if on_poll is not None and (early := on_poll()) is not None:
+                        return AskResponse(
+                            response=early.response, model=early.model or model, chat_url=early.chat_url or page.url
+                        )
                     latest = await read_new_response(page, self.selectors.response_container, before_count)
                     current_text = ""
                     if latest is not None:

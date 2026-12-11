@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import os
+import sys
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -12,7 +13,7 @@ from typing import NamedTuple, TextIO
 
 import httpx
 
-from .backend import GeminiBackend, PlaywrightBackend
+from .backend import AskResponse, GeminiBackend, PlaywrightBackend
 from .config import Config, ProfileConfig
 from .errors import GemdelegateError
 from .locking import active_slot_count
@@ -21,6 +22,14 @@ from .pool import resolve_and_acquire_profile, resolve_profile_for_status
 from .prompt import prepare_prompt
 from .proxy import redact_proxy_url, resolve_proxy_url, verify_proxy_running
 from .safety import HALT_ERROR_CODES, halt_profile
+from .task_queue import (
+    TaskRecord,
+    TaskReport,
+    build_wakeup_prompt,
+    check_gembridge_health,
+    enqueue_task,
+    read_task_report,
+)
 from .timezone import resolve_expected_country, resolve_expected_timezone, verify_timezone
 
 
@@ -33,6 +42,13 @@ class AskResult(NamedTuple):
     repo_path: str | None
     elapsed_ms: int
     completed_at: str
+    status: str = "ok"
+    outcome: str = "completed"
+    task_id: str | None = None
+    summary: str = ""
+    changed_files: tuple[str, ...] = ()
+    commands_run: tuple[str, ...] = ()
+    untrusted: bool = True
 
 
 class StatusResult(NamedTuple):
@@ -78,10 +94,12 @@ def execute_ask(
     refresh_timezone: bool = False,
     timeout_s: float | None = None,
     headed: bool | None = None,
+    allow_dom_fallback: bool = False,
     cwd: Path | None = None,
     stdin: TextIO | None = None,
     backend: GeminiBackend | None = None,
     geoip_transport: httpx.BaseTransport | None = None,
+    hub_transport: httpx.BaseTransport | None = None,
     on_start: Callable[[str | None, str, str, str | None], None] | None = None,
     on_delta: Callable[[str], None] | None = None,
 ) -> AskResult:
@@ -95,6 +113,23 @@ def execute_ask(
         stdin=stdin,
         cwd=cwd,
     )
+    use_mcp = cfg.mcp.enabled and not no_prefix
+    if use_mcp:
+        hub_ok, hub_detail = check_gembridge_health(cfg.mcp.gembridge_health_url, transport=hub_transport)
+        if not hub_ok:
+            if allow_dom_fallback:
+                print(
+                    f"warning: GemBridge MCP hub unavailable ({hub_detail}); falling back to direct DOM mode",
+                    file=sys.stderr,
+                )
+                use_mcp = False
+            else:
+                raise GemdelegateError(
+                    "MCP_UNAVAILABLE",
+                    f"GemBridge MCP hub unavailable: {hub_detail}",
+                    "start GemBridge or pass --allow-dom-fallback",
+                )
+
     acquired = resolve_and_acquire_profile(cfg, profile_name=profile_name)
     be: GeminiBackend | None = None
     try:
@@ -126,13 +161,45 @@ def execute_ask(
 
         delta_cb: Callable[[str], None] | None = _delta_wrapper if on_delta is not None else None
 
+        task: TaskRecord | None = None
+        reported: TaskReport | None = None
+        prompt_to_send = prepared.final_prompt
+        on_poll_cb: Callable[[], AskResponse | None] | None = None
+
+        if use_mcp:
+            repo_p = Path(prepared.repo_path) if prepared.repo_path else None
+            task = enqueue_task(
+                prepared.raw_prompt,
+                repo_path=repo_p,
+                workspace_roots=cfg.mcp.workspace_roots,
+                ttl_s=cfg.mcp.task_ttl_s,
+                max_prompt_bytes=cfg.mcp.max_prompt_bytes,
+            )
+            if repo_p is not None and not task.workspace_matched:
+                print(
+                    f"warning: repo path {repo_p} is outside configured mcp.workspace_roots",
+                    file=sys.stderr,
+                )
+            prompt_to_send = build_wakeup_prompt(task.task_id, cfg.mcp.app_mention)
+
+            def _poll_task() -> AskResponse | None:
+                nonlocal reported
+                assert task is not None
+                rep = read_task_report(task.task_id)
+                if rep is not None:
+                    reported = rep
+                    return AskResponse(response=rep.summary, model=model, chat_url=chat_url or "")
+                return None
+
+            on_poll_cb = _poll_task
+
         be = backend or PlaywrightBackend(cfg.selectors)
         enforce_pacing(acquired.name, model, cfg.pacing)
         record_prompt_sent(acquired.name, model)
         try:
             ans = asyncio.run(
                 be.ask(
-                    prompt=prepared.final_prompt,
+                    prompt=prompt_to_send,
                     profile_dir=acquired.profile_dir,
                     proxy_url=proxy_url,
                     timezone=tz_res.active_tz,
@@ -150,6 +217,7 @@ def execute_ask(
                     webrtc_js_patch=cfg.browser.webrtc_js_patch,
                     keep_alive=cfg.browser.keep_alive,
                     on_delta=delta_cb,
+                    on_poll=on_poll_cb,
                 )
             )
         except GemdelegateError as exc:
@@ -170,6 +238,45 @@ def execute_ask(
             raise
 
         elapsed_ms = int((time.monotonic() - t0) * 1000)
+        if task is not None:
+            if reported is None:
+                reported = read_task_report(task.task_id)
+            if reported is not None:
+                return AskResult(
+                    response=reported.summary,
+                    model=ans.model,
+                    profile=acquired.name,
+                    profile_type=acquired.profile.type,
+                    chat_url=ans.chat_url,
+                    repo_path=prepared.repo_path,
+                    elapsed_ms=elapsed_ms,
+                    completed_at=_utc_iso(),
+                    status="ok",
+                    outcome=reported.outcome,
+                    task_id=task.task_id,
+                    summary=reported.summary,
+                    changed_files=tuple(reported.changed_files),
+                    commands_run=tuple(reported.commands_run),
+                    untrusted=True,
+                )
+            return AskResult(
+                response=ans.response,
+                model=ans.model,
+                profile=acquired.name,
+                profile_type=acquired.profile.type,
+                chat_url=ans.chat_url,
+                repo_path=prepared.repo_path,
+                elapsed_ms=elapsed_ms,
+                completed_at=_utc_iso(),
+                status="completed_unreported",
+                outcome="completed",
+                task_id=task.task_id,
+                summary=ans.response,
+                changed_files=(),
+                commands_run=(),
+                untrusted=True,
+            )
+
         return AskResult(
             response=ans.response,
             model=ans.model,
@@ -179,6 +286,13 @@ def execute_ask(
             repo_path=prepared.repo_path,
             elapsed_ms=elapsed_ms,
             completed_at=_utc_iso(),
+            status="ok",
+            outcome="completed",
+            task_id=None,
+            summary=ans.response,
+            changed_files=(),
+            commands_run=(),
+            untrusted=True,
         )
     finally:
         acquired.lease.release()

@@ -60,6 +60,7 @@ def test_execute_ask_streams_and_promotes_partial_error_to_exit_4(monkeypatch, t
         )
         cfg.proxy.url = f"socks5://127.0.0.1:{port}"
         cfg.pacing.min_delay_s = 0.0
+        cfg.mcp.enabled = False
         tz_t = httpx.MockTransport(
             lambda req: httpx.Response(200, json={"ip": "1.2.3.4", "timezone": "America/New_York"})
         )
@@ -174,6 +175,7 @@ def test_execute_status_returns_profile_state(monkeypatch, tmp_path):
         )
         cfg.proxy.url = f"socks5://127.0.0.1:{port}"
         cfg.pacing.min_delay_s = 0.0
+        cfg.mcp.enabled = False
         tz_t = httpx.MockTransport(
             lambda req: httpx.Response(200, json={"ip": "5.6.7.8", "timezone": "America/New_York"})
         )
@@ -204,6 +206,7 @@ def test_execute_ask_enforces_pacing_daily_cap_without_halting(monkeypatch, tmp_
         cfg.proxy.url = f"socks5://127.0.0.1:{port}"
         cfg.pacing.min_delay_s = 0.0
         cfg.pacing.daily_cap = 1
+        cfg.mcp.enabled = False
         tz_t = httpx.MockTransport(
             lambda req: httpx.Response(200, json={"ip": "1.2.3.4", "timezone": "America/New_York"})
         )
@@ -220,6 +223,163 @@ def test_execute_ask_enforces_pacing_daily_cap_without_halting(monkeypatch, tmp_
         assert exc_info.value.exit_code == EXIT_RATE_LIMITED
         assert len(fb.calls) == 1
         assert read_halt_state(pdir) is None
+    finally:
+        stop.set()
+        t.join(timeout=1.0)
+
+
+def test_execute_ask_mcp_pull_mode_reported_and_unreported(monkeypatch, tmp_path):
+    import re
+
+    from gemdelegate.task_queue import report_task_done
+
+    monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
+    port, t, stop = _start_socks5_ok()
+    try:
+        pdir = tmp_path / "data" / "profiles" / "mcp1"
+        cfg = Config(
+            default_profile="mcp1",
+            profiles={"mcp1": ProfileConfig(type="paid", user_data_dir=str(pdir))},
+        )
+        cfg.proxy.url = f"socks5://127.0.0.1:{port}"
+        cfg.pacing.min_delay_s = 0.0
+        tz_t = httpx.MockTransport(
+            lambda _req: httpx.Response(200, json={"ip": "1.2.3.4", "timezone": "America/New_York"})
+        )
+        hub_ok = httpx.MockTransport(lambda _req: httpx.Response(200, json={"status": "ok"}))
+
+        def _simulate_gemini_report(wakeup_prompt: str) -> None:
+            m = re.search(r'task_id="([^"]+)"', wakeup_prompt)
+            assert m is not None
+            report_task_done(
+                m.group(1),
+                outcome="completed",
+                summary="Done via MCP",
+                changed_files=["a.py"],
+                commands_run=["pytest"],
+            )
+
+        fb_reported = FakeBackend(chunks=["DOM chatter"], on_ask=_simulate_gemini_report)
+        res = execute_ask(
+            cfg,
+            prompt_arg="Implement feature",
+            cwd=tmp_path,
+            backend=fb_reported,
+            geoip_transport=tz_t,
+            hub_transport=hub_ok,
+        )
+        assert res.status == "ok"
+        assert res.outcome == "completed"
+        assert res.task_id is not None
+        assert res.summary == "Done via MCP"
+        assert res.response == "Done via MCP"
+        assert res.changed_files == ("a.py",)
+        assert res.commands_run == ("pytest",)
+        assert res.untrusted is True
+        assert "@Gembridge" in fb_reported.calls[0]["prompt"]
+
+        # DOM settles without calling report_task_done -> completed_unreported
+        fb_unreported = FakeBackend(chunks=["Fallback DOM answer"])
+        res_un = execute_ask(
+            cfg,
+            prompt_arg="Just explain",
+            cwd=tmp_path,
+            backend=fb_unreported,
+            geoip_transport=tz_t,
+            hub_transport=hub_ok,
+        )
+        assert res_un.status == "completed_unreported"
+        assert res_un.outcome == "completed"
+        assert res_un.task_id is not None
+        assert res_un.summary == "Fallback DOM answer"
+        assert res_un.untrusted is True
+    finally:
+        stop.set()
+        t.join(timeout=1.0)
+
+
+def test_execute_ask_mcp_unavailable_and_allow_dom_fallback_safety(monkeypatch, tmp_path):
+    from gemdelegate.errors import EXIT_NEEDS_HUMAN, EXIT_NETWORK
+
+    monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
+    port, t, stop = _start_socks5_ok()
+    try:
+        pdir = tmp_path / "data" / "profiles" / "mcp2"
+        cfg = Config(
+            default_profile="mcp2",
+            profiles={"mcp2": ProfileConfig(type="paid", user_data_dir=str(pdir))},
+        )
+        cfg.proxy.url = f"socks5://127.0.0.1:{port}"
+        cfg.pacing.min_delay_s = 0.0
+        tz_t = httpx.MockTransport(
+            lambda _req: httpx.Response(200, json={"ip": "1.2.3.4", "timezone": "America/New_York"})
+        )
+        hub_down = httpx.MockTransport(lambda _req: httpx.Response(503, text="down"))
+
+        # Without --allow-dom-fallback -> MCP_UNAVAILABLE (exit 3)
+        fb = FakeBackend(chunks=["unused"])
+        with pytest.raises(GemdelegateError) as exc_unavail:
+            execute_ask(
+                cfg,
+                prompt_arg="hello",
+                cwd=tmp_path,
+                backend=fb,
+                geoip_transport=tz_t,
+                hub_transport=hub_down,
+            )
+        assert exc_unavail.value.code == "MCP_UNAVAILABLE"
+        assert exc_unavail.value.exit_code == EXIT_NETWORK
+        assert len(fb.calls) == 0
+
+        # With --allow-dom-fallback -> falls back to direct DOM prompt
+        res_fb = execute_ask(
+            cfg,
+            prompt_arg="hello",
+            cwd=tmp_path,
+            allow_dom_fallback=True,
+            backend=fb,
+            geoip_transport=tz_t,
+            hub_transport=hub_down,
+        )
+        assert res_fb.status == "ok"
+        assert res_fb.task_id is None
+        assert res_fb.response == "unused"
+        assert "@Gemdelegate" in fb.calls[0]["prompt"]
+
+        # --allow-dom-fallback MUST NEVER swallow NEEDS_HUMAN or RATE_LIMITED
+        hub_ok = httpx.MockTransport(lambda _req: httpx.Response(200, json={"status": "ok"}))
+        fb_human = FakeBackend(
+            fail_before_stream=GemdelegateError("VERIFICATION_REQUIRED", "captcha", "resolve manually")
+        )
+        with pytest.raises(GemdelegateError) as exc_human:
+            execute_ask(
+                cfg,
+                prompt_arg="hello",
+                cwd=tmp_path,
+                allow_dom_fallback=True,
+                backend=fb_human,
+                geoip_transport=tz_t,
+                hub_transport=hub_ok,
+            )
+        assert exc_human.value.code == "VERIFICATION_REQUIRED"
+        assert exc_human.value.exit_code == EXIT_NEEDS_HUMAN
+        assert read_halt_state(pdir) is not None
+
+        # Clear halt and verify RATE_LIMITED is never swallowed either
+        (pdir / ".halted.json").unlink()
+        fb_rl = FakeBackend(fail_before_stream=GemdelegateError("RATE_LIMITED", "429", "wait"))
+        with pytest.raises(GemdelegateError) as exc_rl:
+            execute_ask(
+                cfg,
+                prompt_arg="hello",
+                cwd=tmp_path,
+                allow_dom_fallback=True,
+                backend=fb_rl,
+                geoip_transport=tz_t,
+                hub_transport=hub_ok,
+            )
+        assert exc_rl.value.code == "RATE_LIMITED"
+        assert exc_rl.value.exit_code == EXIT_RATE_LIMITED
     finally:
         stop.set()
         t.join(timeout=1.0)

@@ -104,6 +104,32 @@ class LimitsConfig(pydantic.BaseModel):
     login_timeout_s: int = 600
 
 
+class McpConfig(pydantic.BaseModel):
+    model_config = {"extra": "forbid"}
+    enabled: bool = True
+    app_mention: str = "@Gembridge"
+    gembridge_health_url: str = "http://127.0.0.1:8787/health"
+    task_ttl_s: int = 600
+    max_prompt_bytes: int = 44_000
+    workspace_roots: dict[str, str] = pydantic.Field(
+        default_factory=lambda: {"": "~/projects", "@dev": "~/dev"}
+    )
+
+    @pydantic.field_validator("task_ttl_s")
+    @classmethod
+    def _positive_ttl(cls, v: int) -> int:
+        if v <= 0:
+            raise ValueError("task_ttl_s must be > 0")
+        return v
+
+    @pydantic.field_validator("max_prompt_bytes")
+    @classmethod
+    def _valid_prompt_bytes(cls, v: int) -> int:
+        if v < 1024 or v > 46_000:
+            raise ValueError("max_prompt_bytes must be between 1024 and 46000")
+        return v
+
+
 class SelectorsConfig(pydantic.BaseModel):
     model_config = {"extra": "forbid"}
     composer: list[str] = []
@@ -154,6 +180,7 @@ class Config(pydantic.BaseModel):
     browser: BrowserConfig = BrowserConfig()
     pacing: PacingConfig = PacingConfig()
     limits: LimitsConfig = LimitsConfig()
+    mcp: McpConfig = pydantic.Field(default_factory=McpConfig)
     selectors: SelectorsConfig = SelectorsConfig()
     profiles: dict[str, ProfileConfig] = {}
 

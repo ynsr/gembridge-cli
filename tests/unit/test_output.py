@@ -43,6 +43,9 @@ def test_emit_json_and_jsonl():
     emit_ask_result(res, "json", stdout=out, stderr=err)
     parsed = json.loads(out.getvalue())
     assert parsed["response"] == "hi"
+    assert parsed["untrusted"] is True
+    assert parsed["status"] == "ok"
+    assert parsed["changed_files"] == []
     assert err.getvalue() == ""
 
     sout = io.StringIO()

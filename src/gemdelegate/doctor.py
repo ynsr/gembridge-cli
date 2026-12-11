@@ -15,6 +15,7 @@ from .browser_cdp import check_brave_fingerprinting_note, resolve_browser_binary
 from .config import Config, ProfileConfig, resolve_profile_dir
 from .errors import GemdelegateError
 from .proxy import redact_proxy_url, resolve_proxy_url, verify_proxy_running
+from .task_queue import check_gembridge_health
 from .timezone import resolve_expected_country, resolve_expected_timezone, verify_timezone
 
 _REQUIRED_DEPS = (
@@ -99,6 +100,7 @@ def run_doctor(
     refresh_timezone: bool = False,
     backend: GeminiBackend | None = None,
     geoip_transport: httpx.BaseTransport | None = None,
+    hub_transport: httpx.BaseTransport | None = None,
 ) -> tuple[bool, list[dict[str, Any]]]:
     """Run health checks and return (all_ok, checks)."""
     picked = _pick_profile(cfg)
@@ -197,5 +199,9 @@ def run_doctor(
             )
         except GemdelegateError as exc:
             checks.append({"name": "auth", "ok": False, "detail": exc.message})
+
+    if cfg.mcp.enabled:
+        hub_ok, hub_detail = check_gembridge_health(cfg.mcp.gembridge_health_url, transport=hub_transport)
+        checks.append({"name": "gembridge_hub", "ok": hub_ok, "detail": hub_detail})
 
     return all(bool(c["ok"]) for c in checks), checks

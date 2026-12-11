@@ -40,6 +40,7 @@ def test_doctor_reports_missing_when_proxy_down(monkeypatch, tmp_path):
     pdir = tmp_path / "data" / "profiles" / "p1"
     cfg = Config(default_profile="p1", profiles={"p1": ProfileConfig(type="free", user_data_dir=str(pdir))})
     cfg.proxy.url = "socks5://127.0.0.1:1"
+    cfg.mcp.enabled = False
     ok, checks = run_doctor(cfg, backend=FakeBackend())
     assert ok is False
     assert any(c["name"] == "proxy" and c["ok"] is False for c in checks)
@@ -70,13 +71,20 @@ def test_doctor_reports_ok_when_proxy_tz_and_auth_pass(monkeypatch, tmp_path):
         transport = httpx.MockTransport(
             lambda _req: httpx.Response(200, json={"ip": "1.2.3.4", "timezone": "America/New_York"})
         )
-        ok, checks = run_doctor(cfg, backend=FakeBackend(authenticated=True), geoip_transport=transport)
+        hub_ok = httpx.MockTransport(lambda _req: httpx.Response(200, json={"status": "ok"}))
+        ok, checks = run_doctor(
+            cfg,
+            backend=FakeBackend(authenticated=True),
+            geoip_transport=transport,
+            hub_transport=hub_ok,
+        )
         assert ok is True
         assert any(c["name"] == "chromium" and c["ok"] is True for c in checks)
         assert any(c["name"] == "profile_perms" and c["ok"] is True for c in checks)
         assert any(c["name"] == "proxy" and c["ok"] is True for c in checks)
         assert any(c["name"] == "timezone" and c["ok"] is True for c in checks)
         assert any(c["name"] == "auth" and c["ok"] is True for c in checks)
+        assert any(c["name"] == "gembridge_hub" and c["ok"] is True for c in checks)
     finally:
         srv.close()
 
@@ -95,6 +103,7 @@ def test_doctor_fails_on_zero_profiles_bad_perms_and_missing_chromium(monkeypatc
     # Zero profiles -> must fail with profile check and missing chromium
     cfg_empty = Config(default_profile="", profiles={})
     cfg_empty.proxy.url = "socks5://127.0.0.1:1"
+    cfg_empty.mcp.enabled = False
     ok_empty, checks_empty = run_doctor(cfg_empty, backend=FakeBackend())
     assert ok_empty is False
     assert any(c["name"] == "profile" and c["ok"] is False for c in checks_empty)
@@ -110,6 +119,7 @@ def test_doctor_fails_on_zero_profiles_bad_perms_and_missing_chromium(monkeypatc
         profiles={"p1": ProfileConfig(type="free", user_data_dir=str(bad_dir))},
     )
     cfg_bad.proxy.url = "socks5://127.0.0.1:1"
+    cfg_bad.mcp.enabled = False
     ok_bad, checks_bad = run_doctor(cfg_bad, backend=FakeBackend())
     assert ok_bad is False
     assert any(c["name"] == "profile_perms" and c["ok"] is False for c in checks_bad)
@@ -145,7 +155,13 @@ def test_doctor_redacts_proxy_shows_country_and_brave_advisory(monkeypatch, tmp_
                 json={"ip": "1.2.3.4", "timezone": "America/New_York", "country_code": "US"},
             )
         )
-        ok, checks = run_doctor(cfg, backend=FakeBackend(authenticated=True), geoip_transport=transport)
+        hub_ok = httpx.MockTransport(lambda _req: httpx.Response(200, json={"status": "ok"}))
+        ok, checks = run_doctor(
+            cfg,
+            backend=FakeBackend(authenticated=True),
+            geoip_transport=transport,
+            hub_transport=hub_ok,
+        )
         assert ok is True
         by_name = {c["name"]: c for c in checks}
         assert "alice" not in by_name["proxy"]["detail"]
@@ -153,5 +169,16 @@ def test_doctor_redacts_proxy_shows_country_and_brave_advisory(monkeypatch, tmp_
         assert "country=US" in by_name["timezone"]["detail"]
         assert by_name["brave_fingerprint"]["ok"] is True
         assert "Brave" in by_name["brave_fingerprint"]["detail"]
+
+        # When GemBridge hub is down and mcp.enabled=True -> gembridge_hub fails
+        hub_down = httpx.MockTransport(lambda _req: httpx.Response(503, text="down"))
+        ok_down, checks_down = run_doctor(
+            cfg,
+            backend=FakeBackend(authenticated=True),
+            geoip_transport=transport,
+            hub_transport=hub_down,
+        )
+        assert ok_down is False
+        assert any(c["name"] == "gembridge_hub" and c["ok"] is False for c in checks_down)
     finally:
         srv.close()

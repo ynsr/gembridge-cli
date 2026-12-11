@@ -52,7 +52,7 @@ def register_cli_help_catalog() -> None:
                 safety=("mutates-remote",),
                 key_flags=(
                     "--file/-f/--prompt-file, --repo/--repo-path, --profile/-p,"
-                    " --model/-m, --headed/--headless, --stream, --output/-o, --json"
+                    " --model/-m, --headed/--headless, --allow-dom-fallback, --stream, --output/-o, --json"
                 ),
                 examples=(
                     "gemdelegate ask 'Hello'",
@@ -85,6 +85,12 @@ def register_cli_help_catalog() -> None:
                 panel="Management",
                 safety=("read-only",),
                 examples=("gemdelegate schema",),
+            ),
+            "mcp-stdio": HelpMeta(
+                summary="Run the 2-tool stdio MCP server for GemBridge Local MCP Hub.",
+                panel="Core",
+                safety=("mutates-local",),
+                examples=("gmd mcp-stdio",),
             ),
             "profile": HelpMeta(summary="Manage browser profiles.", panel="Management"),
             "browser": HelpMeta(summary="Inspect and stop long-lived profile browsers.", panel="Management"),
