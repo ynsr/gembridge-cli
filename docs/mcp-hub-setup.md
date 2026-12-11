@@ -1,0 +1,154 @@
+# GemBridge Local MCP Hub Setup & M7 Supervised Live Test Protocol
+
+`gemdelegate` (`gmd`) integrates with [`GemBridge`](https://github.com/mingzi206-gh/GemBridge) using a 2-tool pull model:
+
+1. `gmd ask` writes a single-use task (`<= 44,000` bytes) to the local task queue (`state_dir()/tasks/<task_id>.json`) and sends Gemini a short `@Gembridge` wake-up prompt containing `task_id`.
+2. Gemini Web invokes `GemBridge` over OAuth 2.1 + public HTTPS (see [tunnels.md](tunnels.md)).
+3. `GemBridge`'s Local MCP Hub (**Direct** mode) bridges `gmd mcp-stdio` as server `gmd`, exposing `gmd__get_pending_task` and `gmd__report_task_done`.
+4. `gmd` handles `@Gembridge` approval cards (M5b), receives the structured completion report from `report_task_done` (or falls back to DOM settle if unreported), and emits the result (`untrusted=true`).
+
+---
+
+## 1. Register `gmd mcp-stdio` in GemBridge (`/ui`)
+
+1. Start `GemBridge` locally and confirm its health endpoint responds:
+   ```bash
+   curl -fsS http://127.0.0.1:8787/health
+   ```
+2. Open the `GemBridge` Web UI in your browser:
+   ```text
+   http://127.0.0.1:8787/ui
+   ```
+3. Navigate to **Local MCP Hub** and select **Direct** mode (so Gemini sees tools directly as `gmd__get_pending_task` and `gmd__report_task_done`).
+4. Add a new stdio server entry:
+   - **Server name:** `gmd`
+   - **Command:** `gmd` (or `/path/to/.venv/bin/gmd` if `gmd` is not on `GemBridge`'s `PATH`)
+   - **Args:** `["mcp-stdio"]`
+   - **Environment:** inherit default environment (or set `GEMDELEGATE_STATE_DIR` if customized so `gmd` and `gmd mcp-stdio` share the same task directory).
+5. Save/reload the hub and verify the two tools appear:
+   - `gmd__get_pending_task` (`readOnlyHint=true`, `destructiveHint=false`, `idempotentHint=false`, `openWorldHint=false`)
+   - `gmd__report_task_done` (`readOnlyHint=false`, `destructiveHint=false`, `idempotentHint=true`, `openWorldHint=false`)
+
+> **Payload cap note:** `GemBridge` (`mcp_hub.py`) caps bridged stdio tool output at **48 KB per block / 64 KB total**. `gemdelegate` enforces a default `44,000`-byte prompt limit (`[mcp].max_prompt_bytes`) so claimed task payloads stay comfortably inside that limit.
+
+---
+
+## 2. Workspace Root Mapping (`~/projects` & `~/dev` as `@dev`)
+
+Configure `GemBridge` with `~/projects` as the primary workspace and `~/dev` as an extra mount named `@dev`, and match those roots in `gemdelegate`'s `config.toml` (`[mcp.workspace_roots]`):
+
+```toml
+[mcp]
+enabled = true
+app_mention = "@Gembridge"
+gembridge_health_url = "http://127.0.0.1:8787/health"
+task_ttl_s = 600
+max_prompt_bytes = 44000
+
+[mcp.workspace_roots]
+"" = "~/projects"
+"@dev" = "~/dev"
+```
+
+When you run `gmd ask --repo <path> "..."`, `map_repo_to_gembridge_path()` matches the deepest configured root first:
+- `~/projects/my-repo` -> `my-repo`
+- `~/dev/sandbox` -> `@dev/sandbox`
+- Paths outside configured roots fall back to the resolved path string.
+
+---
+
+## 3. Approval Card Policy (`[approvals]`)
+
+Gemini Web displays confirmation cards before calling MCP tools. `gemdelegate` parses the card app name, tool name, and buttons (`approvals.py`) and enforces a fail-closed policy:
+
+```toml
+[approvals]
+default_mode = "always_allow"
+allowed_apps = ["Gembridge"]
+max_auto_approvals_per_ask = 25
+max_same_tool_always_repeats = 2
+click_delay_ms = 250
+manual_timeout_s = 120.0
+
+[approvals.per_tool]
+# Optional per-tool overrides: "always_allow" | "allow_once" | "manual"
+# "gmd__report_task_done" = "always_allow"
+```
+
+Per-invocation override via CLI:
+
+```bash
+gmd ask --repo ~/projects/demo --approval-mode manual "Inspect README.md"
+```
+
+Fail-closed guarantees:
+- Cards from any app not in `allowed_apps` (e.g., foreign/spoofed app names) halt immediately with `UNRECOGNIZED_CARD` (exit `5`).
+- Negative/ambiguous button labels (e.g., `Don't allow`, missing or duplicate target buttons) halt immediately with `UNRECOGNIZED_CARD` (exit `5`).
+- More than `max_same_tool_always_repeats` (default `2`) `Always allow` clicks for the same tool in one `ask` halts as a UI loop (`UNRECOGNIZED_CARD`, exit `5`).
+- Every decision is appended to `state_dir()/approvals_audit.jsonl`.
+- `--allow-dom-fallback` ONLY falls back to direct DOM mode when `GemBridge` is unreachable (`MCP_UNAVAILABLE`). It NEVER triggers on `NEEDS_HUMAN`, `RATE_LIMITED`, `ACCOUNT_MISMATCH`, `UNRECOGNIZED_CARD`, or `PROFILE_HALTED`.
+
+---
+
+## 4. M7 Supervised Live Test Protocol
+
+The M7 live protocol validates end-to-end behavior against real `gemini.google.com` + `GemBridge` under strict human supervision.
+
+### Mandatory Guardrails
+
+- **Daily live-prompt budget:** **10 prompts maximum per UTC day** across all M7 tests (set `[pacing] daily_cap = 10` during M7).
+- **Dev side account only:** Use a dedicated side account, never a personal/primary Google account. Add your primary account's SHA-256 email hash to `forbidden_emails_sha256` in `config.toml`.
+- **Human performs all logins:** Run `gmd login --profile <name> --expected-email <side-email>` manually and sign in interactively in the headed browser window.
+- **Stop on exit `5` or `6`:** On `NEEDS_HUMAN` (exit `5`) or `RATE_LIMITED` (exit `6`), STOP immediately. Never auto-switch profiles (`gmd profile rotate` is manual-only after resolving the cause, and halted profiles require `gmd profile resume <name>`).
+
+### Pre-Flight (Offline / Local Checks)
+
+1. Confirm `GemBridge` health and public HTTPS tunnel (see [tunnels.md](tunnels.md)).
+2. Verify local diagnostics pass:
+   ```bash
+   gmd doctor --json
+   gmd status --profile <dev-profile> --json
+   ```
+   Confirm `proxy`, `timezone`, `expected_country`, `auth`, and `gembridge_hub` all report `ok: true`.
+
+### Test Cases
+
+#### T3 — Approval Cards (`always_allow`, `manual`, fail-closed)
+1. Run a read-only prompt with `--approval-mode manual`:
+   ```bash
+   gmd ask --profile <dev-profile> --repo ~/projects/gembridge-cli --approval-mode manual "List top-level files using Gembridge."
+   ```
+   - **Pass criteria:** Browser stays visible and waits on the approval card; human clicks allow; task completes; `state_dir()/approvals_audit.jsonl` logs `wait_manual`.
+2. Run a second prompt with default `--approval-mode always_allow`:
+   ```bash
+   gmd ask --profile <dev-profile> --repo ~/projects/gembridge-cli --approval-mode always_allow --json "Read pyproject.toml version using Gembridge."
+   ```
+   - **Pass criteria:** Card is clicked automatically after `click_delay_ms`, `approvals_audit.jsonl` records `click_always` for `Gembridge`, and `result.status == "ok"`.
+
+#### T6 — Payload Size Cap & `report_task_done`
+1. Verify local rejection of oversized prompt (>44,000 bytes) before any browser call:
+   ```bash
+   python3 -c 'print("x" * 45000)' | gmd ask --profile <dev-profile> --json
+   ```
+   - **Pass criteria:** Fails immediately with `INVALID_INPUT` (no browser prompt sent; daily prompt budget not consumed).
+2. Run a normal workspace task under `~/dev` (`@dev`) to verify workspace mapping and `report_task_done`:
+   ```bash
+   gmd ask --profile <dev-profile> --repo ~/dev/<test-repo> --json "Summarize the README in 2 bullets and report via report_task_done."
+   ```
+   - **Pass criteria:** JSON output contains `status: "ok"`, `outcome: "completed"`, non-empty `task_id`, `summary`, and `untrusted: true`. Re-querying the same `task_id` via `get_pending_task` is rejected (single-use claim).
+
+#### T7 — Signed-In Account DOM Verification
+1. Verify normal signed-in run passes `verify_account_identity` (`.identity.json` matches DOM email).
+2. Sign out or switch accounts manually in the headed browser, then run `gmd ask --profile <dev-profile> "Ping"`.
+   - **Pass criteria:** Fails closed with `ACCOUNT_MISMATCH` (exit `5`), creates `.halted.json`, and stops browser execution. Re-authenticate manually with `gmd login` and clear halt with `gmd profile resume <dev-profile>`.
+
+#### T8 — WebRTC Leak Test
+1. Keep `[browser] headed_default = true` and `webrtc_js_patch = false` (relying on `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`, `--enforce-webrtc-ip-permission-check`, and `Default/Preferences` `webrtc.*`).
+2. With the headed CDP browser open over the configured proxy, open a WebRTC leak check page in a separate tab (or inspect `RTCPeerConnection` candidates via DevTools) while keeping Gemini prompts within budget.
+   - **Pass criteria:** Zero non-proxied local LAN or real public IP candidates are exposed.
+   - If any local/real IP candidate leaks, set `[browser] webrtc_js_patch = true` in `config.toml`, restart with `gmd browser stop --profile <dev-profile>`, and re-verify.
+
+#### T9 — Brave Fingerprint Stability (If Using Brave)
+1. If `browser_binary` resolves to Brave (`gmd doctor` emits `brave_fingerprint` advisory):
+   - Launch via `gmd ask` (or `gmd status`), record canvas/WebGL fingerprint hash in the headed browser, then run `gmd browser stop --profile <dev-profile>` and relaunch.
+   - **Pass criteria:** Fingerprint remains consistent across browser restarts (no per-session randomization). If hashes change between runs, set Brave Shields fingerprinting protection to **Standard** or **Off** specifically for `gemini.google.com`.

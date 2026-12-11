@@ -14,17 +14,16 @@ All default tests pass offline — Playwright and HTTP are mocked; live tests ar
 
 ## Architecture
 
-1. `cli.py` — Typer root app (`ask`, `login`, `status`, `doctor`, `schema`, `profile`, `completions`) and `main()` console entry with structured stderr error handling and exit codes `0/1/2/3/4/5/6` (`5=NEEDS_HUMAN`, `6=RATE_LIMITED`).
-2. `cli_profile.py` — `profile` subcommand group (`add`, `list`, `show`, `use`, `rotate`, `resume`, `remove` with `--dry-run`/`--yes`).
+1. `cli.py` — Typer root app (`ask`, `login`, `status`, `doctor`, `schema`, `mcp-stdio`, `profile`, `browser`, `completions`) and `main()` console entry with structured stderr error handling and exit codes `0/1/2/3/4/5/6` (`5=NEEDS_HUMAN`, `6=RATE_LIMITED`).
+2. `cli_profile.py` & `cli_browser.py` — `profile` (`add`, `list`, `show`, `use`, `rotate`, `resume`, `remove`) and `browser` (`status`, `stop`) subcommand groups.
 3. `cli_catalog.py` & `cli_help.py` — Command metadata catalog, plain-text `full` help, Rich `compact` help, and `--help-json` rendering.
-4. `config.py` — Pydantic v2 config & profile models stored under `GEMDELEGATE_CONFIG_DIR` (or platformdirs default).
-5. `backend.py`, `browser_cdp.py` & `selectors.py` — Standalone Chrome/Chromium/Brave subprocess + Playwright CDP attach (`connect_over_cdp`) and DOM selectors.
-6. `runner.py` & `prompt.py` — Prompt loading/repo context assembly and execution orchestration with pool slot acquisition.
-7. `pool.py` & `locking.py` — Profile pool selection (`paid`/`free` tiers) and file-backed concurrency locks.
-8. `proxy.py` & `timezone.py` — Proxy URL normalization/validation and IP-based timezone detection with caching.
-9. `login.py` — Headed browser authentication flow for profiles.
-10. `doctor.py` — Environment and profile health checks (`status: ok|missing`).
-11. `output.py` & `errors.py` — Output formatting (`text`/`markdown`/`json`/`csv`/`tsv`), human vs agent error envelopes, and exit-code mapping.
+4. `config.py` — Pydantic v2 config & profile models (`ProxyConfig`, `BrowserConfig`, `PacingConfig`, `LimitsConfig`, `McpConfig`, `ApprovalsConfig`, `SelectorsConfig`) under `GEMDELEGATE_CONFIG_DIR`.
+5. `backend.py`, `browser_cdp.py`, `selectors.py` & `dom_extract.py` — Long-lived single-tab Chrome/Chromium/Brave subprocess + Playwright CDP attach (`connect_over_cdp`), DOM selectors, and stdlib HTML-to-Markdown response extraction.
+6. `runner.py` & `prompt.py` — Prompt loading/repo context assembly, MCP pull-mode vs `--allow-dom-fallback` orchestration, and pool slot acquisition.
+7. `task_queue.py` & `mcp_stdio.py` — Atomic per-task JSON queue (`<=44 KB`, workspace root mapping, GemBridge health probe) and stdlib JSON-RPC 2.0 `stdio` MCP server (`get_pending_task`, `report_task_done`).
+8. `approvals.py` & `safety.py` — Fail-closed MCP approval card policy engine + JSONL audit log, identity markers (`.identity.json`), persistent halts (`.halted.json`), and manual rotation audit log.
+9. `pacing.py`, `pool.py` & `locking.py` — Deterministic fixed pacing (`min_delay_s`, `daily_cap`, `model_cooldown_s`, no jitter), profile pool selection, and file-backed concurrency/browser locks.
+10. `proxy.py`, `timezone.py`, `login.py`, `doctor.py`, `output.py` & `errors.py` — Proxy normalization, GeoIP timezone + `expected_country` verification, standalone headed login, health checks (`status: ok|missing`), output formatting, and exit-code mapping.
 
 ## Conventions
 

@@ -28,7 +28,8 @@ def register_cli_help_catalog() -> None:
             ),
             (
                 "Exit codes:",
-                "0=success | 1=error | 2=usage/config | 3=network/proxy | 4=partial | 5=needs_human | 6=rate_limited.",
+                "0=success | 1=error | 2=usage/config | 3=network/proxy | 4=partial"
+                " | 5=needs_human(halt,no-rotate) | 6=rate_limited(halt,no-rotate).",
             ),
         ),
         group_meta={
@@ -54,6 +55,10 @@ def register_cli_help_catalog() -> None:
                     "--file/-f/--prompt-file, --repo/--repo-path, --profile/-p,"
                     " --model/-m, --headed/--headless, --allow-dom-fallback, --approval-mode,"
                     " --stream, --output/-o, --json"
+                ),
+                constraints=(
+                    "MCP pull mode by default; --allow-dom-fallback only on MCP hub errors."
+                    " Never switch profiles on exit 5 or 6."
                 ),
                 examples=(
                     "gemdelegate ask 'Hello'",
@@ -91,6 +96,7 @@ def register_cli_help_catalog() -> None:
                 summary="Run the 2-tool stdio MCP server for GemBridge Local MCP Hub.",
                 panel="Core",
                 safety=("mutates-local",),
+                constraints="Stdio JSON-RPC 2.0 loop for GemBridge; logs to stderr only; 44 KB prompt cap.",
                 examples=("gmd mcp-stdio",),
             ),
             "profile": HelpMeta(summary="Manage browser profiles.", panel="Management"),

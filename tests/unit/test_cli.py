@@ -307,3 +307,42 @@ def test_ask_allow_dom_fallback_and_mcp_stdio_command(monkeypatch, tmp_path):
     )
     assert res_mcp.exit_code == 0
     assert json.loads(res_mcp.stdout.strip()) == {"jsonrpc": "2.0", "id": 1, "result": {}}
+
+
+def test_cli_help_budgets():
+    """Root, group, and leaf --help outputs stay within AGENTS.md budgets."""
+    root_res = runner.invoke(app, ["--help"])
+    assert root_res.exit_code == 0
+    assert len(root_res.stdout.splitlines()) <= 120
+    assert len(root_res.stdout) <= 12_000
+
+    groups = [["profile"], ["browser"], ["completions"]]
+    for grp in groups:
+        res = runner.invoke(app, [*grp, "--help"])
+        assert res.exit_code == 0
+        assert len(res.stdout.splitlines()) <= 80, f"{grp} exceeded 80 lines"
+        assert len(res.stdout) <= 6_500, f"{grp} exceeded 6500 chars"
+
+    leaves = [
+        ["ask"],
+        ["login"],
+        ["status"],
+        ["doctor"],
+        ["schema"],
+        ["mcp-stdio"],
+        ["profile", "list"],
+        ["profile", "show"],
+        ["profile", "add"],
+        ["profile", "use"],
+        ["profile", "rotate"],
+        ["profile", "resume"],
+        ["profile", "remove"],
+        ["browser", "status"],
+        ["browser", "stop"],
+        ["completions", "show"],
+    ]
+    for leaf in leaves:
+        res = runner.invoke(app, [*leaf, "--help"])
+        assert res.exit_code == 0
+        assert len(res.stdout.splitlines()) <= 55, f"{leaf} exceeded 55 lines"
+        assert len(res.stdout) <= 4_500, f"{leaf} exceeded 4500 chars"

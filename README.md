@@ -1,6 +1,8 @@
-# gemdelegate
+# gemdelegate (`gmd`)
 
-CLI bridge to Gemini Web (`gemini.google.com`) via a standalone Chrome/Chromium/Brave process controlled over loopback CDP (`connect_over_cdp`), with standalone headed login (no CDP flags), mandatory proxy, and GeoIP timezone verification.
+CLI bridge to Gemini Web (`gemini.google.com`) via a headed, long-lived Chrome/Chromium/Brave browser over loopback CDP (`connect_over_cdp`), paired with [`GemBridge`](https://github.com/mingzi206-gh/GemBridge) Local MCP Hub pull execution (`gmd mcp-stdio`).
+
+> **Disclaimer:** No browser or protocol design makes Google account flags or rate limits impossible. `gemdelegate` enforces deterministic pacing, proxy/GeoIP/country pinning, identity verification, and fail-closed halts so human review is requested instead of retrying blindly.
 
 ## Install
 
@@ -9,40 +11,51 @@ CLI bridge to Gemini Web (`gemini.google.com`) via a standalone Chrome/Chromium/
 ./uninstall.sh   # reverses install.sh
 ```
 
-Dev: `uv sync` (venv + deps), then `make check` (`ruff`, `mypy`, `pytest --cov`, `scripts/verify-cli`).
-Tests run offline with mocked browser/network transports.
+Dev setup: `uv sync`, then `make check` (`ruff`, `mypy`, `pytest --cov >= 75%`, `scripts/verify-cli`). All automated tests run offline with mocked browser and HTTP transports.
 
-## Quick start
+## Quick Start
 
 ```bash
-gemdelegate profile add work --type paid               # create a profile
-gemdelegate login --profile work                       # open headed browser to sign in
-gemdelegate doctor                                     # check environment and profiles (status: ok|missing)
-gemdelegate ask 'Explain this diff'                    # send a prompt
-gemdelegate ask --prompt-file prompt.txt --output json # read prompt from file, emit JSON
-gemdelegate status --json                              # inspect proxy, timezone, auth, and slot status
-gemdelegate profile list                               # list configured profiles
-gemdelegate profile use work                           # set default profile
-gemdelegate profile remove work --dry-run              # preview removal; add --yes to execute
-gemdelegate schema                                     # emit JSON Schema for config and result types
-gemdelegate completions show bash                      # bash|zsh|fish (also installed by install.sh)
+gmd profile add work --type paid               # create a profile
+gmd login --profile work --expected-email side@example.com  # human signs in via headed browser
+gmd doctor                                     # check deps, browser, proxy, GeoIP, auth, GemBridge hub
+gmd ask --repo ~/projects/app 'Explain diff'   # enqueue task, wake @Gembridge, emit result
+gmd ask --prompt-file prompt.txt --output json # read prompt from file, emit JSON (untrusted=true)
+gmd browser status --json                      # inspect running long-lived CDP browser processes
+gmd browser stop --profile work                # stop long-lived browser for a profile
+gmd status --json                              # inspect proxy, timezone, auth, and slot status
 ```
 
 ## Commands
 
-- `ask` — Send a prompt to Gemini Web (`--file`/`-f`/`--prompt-file`, `--repo`/`--repo-path`, `--profile`/`-p`, `--model`/`-m`, `--stream`, `--output`/`-o`, `--json`).
-- `login` — Open a headed browser to authenticate a profile (`--profile`/`-p`, `--expected-email`, `--proxy`, `--timezone`, `--timeout`).
+- `ask` — Enqueue a prompt and wake `@Gembridge` (or use `--allow-dom-fallback` on MCP hub failure). Flags: `--file`/`-f`/`--prompt-file`, `--repo`/`--repo-path`, `--profile`/`-p`, `--model`/`-m`, `--headed`/`--headless`, `--allow-dom-fallback`, `--approval-mode` (`always_allow|allow_once|manual`), `--stream`, `--output`/`-o`, `--json`.
+- `mcp-stdio` — Run the stdlib-only JSON-RPC 2.0 stdio MCP server (`get_pending_task`, `report_task_done`) for `GemBridge` Local MCP Hub.
+- `browser` — Inspect and stop long-lived profile browser processes (`status`, `stop`).
+- `login` — Open a standalone headed browser (no CDP flags) to sign in and record the profile identity marker (`--profile`/`-p`, `--expected-email`, `--proxy`, `--timezone`, `--timeout`).
 - `status` — Inspect proxy, timezone, auth, and slot status (`--profile`/`-p`, `--output`/`-o`, `--json`).
-- `doctor` — Run health checks (`--output`/`-o`, `--json`, `--refresh-timezone`).
+- `doctor` — Run environment, GeoIP/country, auth, and `gembridge_hub` health checks (`status: ok|missing`).
 - `schema` — Emit JSON Schema for config and result types.
 - `profile` — Manage profiles (`add`, `list`, `show`, `use`, `rotate`, `resume`, `remove`).
 - `completions` — Generate shell completion scripts (`show bash|zsh|fish`).
 
+## Configuration & Guides
+
+Config lives at `GEMDELEGATE_CONFIG_DIR/config.toml` (defaults to platformdirs user config dir):
+
+- `[proxy]` — Proxy URL (`socks5://...`), `timezone`, `timezone_mode`, `expected_country` (2-letter ISO code), `geoip_urls`.
+- `[browser]` — `headed_default = true`, `keep_alive = true`, `webrtc_js_patch = false`.
+- `[pacing]` — Deterministic fixed spacing: `min_delay_s = 5.0`, `daily_cap = 50`, `model_cooldown_s = 0.0`, `wait_for_delay = true` (no random jitter).
+- `[mcp]` — `enabled = true`, `app_mention = "@Gembridge"`, `gembridge_health_url = "http://127.0.0.1:8787/health"`, `task_ttl_s = 600`, `max_prompt_bytes = 44000`, `[mcp.workspace_roots]` (`"" = "~/projects"`, `"@dev" = "~/dev"`).
+- `[approvals]` — `default_mode = "always_allow"`, `allowed_apps = ["Gembridge"]`, `max_auto_approvals_per_ask = 25`, `max_same_tool_always_repeats = 2`, `click_delay_ms = 250`, `manual_timeout_s = 120.0`, `[approvals.per_tool]`.
+
+Guides:
+- [docs/tunnels.md](docs/tunnels.md) — Public HTTPS ingress options (Tailscale Funnel, Cloudflare Tunnel, ngrok, VPS reverse proxy, private VPN & port-forward caveats).
+- [docs/mcp-hub-setup.md](docs/mcp-hub-setup.md) — Registering `gmd mcp-stdio` in `GemBridge` `/ui`, workspace roots, `[approvals]`, and the M7 Supervised Live Test Protocol.
+
 ## Contract
 
 - stdout carries data only; logs, prompts, and errors go to stderr.
-- Output formats: `--output text|markdown|json|csv|tsv` (`--json` alias for JSON).
+- Output formats: `--output text|markdown|json|csv|tsv` (`--json` alias for JSON). Responses carry `untrusted: true`.
 - Help modes: `-h`/`--help` prints plain-text agent help; `-hc`/`--help-compact` prints Rich compact help; `--help-json` emits JSON. Override with `GEMDELEGATE_HELP=full|compact`.
-- Exit codes: `0` success · `1` error · `2` usage/config · `3` network/proxy · `4` partial · `5` `NEEDS_HUMAN` · `6` `RATE_LIMITED`.
+- Exit codes: `0` success · `1` error · `2` usage/config · `3` network/proxy · `4` partial · `5` `NEEDS_HUMAN` · `6` `RATE_LIMITED`. Never auto-switch profiles on exit `5` or `6`.
 - `NO_COLOR`, `TERM=dumb`, and `--no-color` suppress styling.
-- Config directory defaults to platformdirs user config dir; override with `GEMDELEGATE_CONFIG_DIR`.
