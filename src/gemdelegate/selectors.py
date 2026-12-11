@@ -76,6 +76,8 @@ _DEFAULTS = SelectorSet(
         ".mcp-confirmation-card",
     ),
     task_mode_button=(
+        'chat-spark-toggle button:has-text("Task")',
+        'chat-spark-toggle gem-segmented-button[data-value="40"] button',
         'button[data-test-id*="task-mode"]',
         'button[role="tab"]:text-is("Task")',
         '[role="radio"]:text-is("Task")',

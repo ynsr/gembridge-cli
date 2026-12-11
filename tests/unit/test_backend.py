@@ -94,6 +94,8 @@ def test_verification_selectors_use_unquoted_substring_match():
     sel = build_selectors()
     assert "text=Verify it's you" in sel.verification_indicator
     assert "text=unusual traffic" in sel.verification_indicator
+    assert sel.task_mode_button[0] == 'chat-spark-toggle button:has-text("Task")'
+    assert sel.task_mode_button[1] == 'chat-spark-toggle gem-segmented-button[data-value="40"] button'
 
 
 def test_first_visible_uses_wait_for_and_falls_back():
