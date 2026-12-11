@@ -305,3 +305,223 @@ def test_headed_login_wraps_launch_failure_as_browser_launch_failed(monkeypatch,
         )
     assert exc_info.value.code == "BROWSER_LAUNCH_FAILED"
     assert "No usable sandbox!" in exc_info.value.message
+
+
+def test_is_cdp_endpoint_alive_and_brave_advisory(monkeypatch):
+    import gemdelegate.browser_cdp as cdp_mod
+
+    assert cdp_mod.is_cdp_endpoint_alive("ws://example.com:9222/devtools/browser/1") is False
+    assert cdp_mod.is_cdp_endpoint_alive("not-a-url") is False
+
+    monkeypatch.setattr(cdp_mod, "probe_cdp_ws_url", lambda port, timeout_s=1.0: f"ws://127.0.0.1:{port}/ok")
+    assert cdp_mod.is_cdp_endpoint_alive("ws://127.0.0.1:9222/devtools/browser/1") is True
+
+    def _fail_probe(port: int, timeout_s: float = 1.0) -> str:
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(cdp_mod, "probe_cdp_ws_url", _fail_probe)
+    assert cdp_mod.is_cdp_endpoint_alive("ws://127.0.0.1:9222/devtools/browser/1") is False
+
+    note = cdp_mod.check_brave_fingerprinting_note("/usr/bin/brave-browser")
+    assert note is not None and "Brave" in note and "T9" in note
+    assert cdp_mod.check_brave_fingerprinting_note("/usr/bin/google-chrome") is None
+    assert cdp_mod.check_brave_fingerprinting_note("") is None
+
+
+def test_ensure_cdp_browser_redacted_reuse_and_dead_endpoint_respawn(monkeypatch, tmp_path):
+    import os
+
+    import gemdelegate.browser_cdp as cdp_mod
+    from gemdelegate.locking import BrowserMetadata, write_browser_metadata
+
+    pdir = tmp_path / "prof"
+    pdir.mkdir(mode=0o700)
+    raw_proxy = "socks5://alice:secret@127.0.0.1:20170"
+    write_browser_metadata(
+        pdir,
+        BrowserMetadata(
+            pid=os.getpid(),
+            ws_url="ws://127.0.0.1:9333/devtools/browser/1",
+            proxy_url=raw_proxy,
+            timezone="America/New_York",
+            headed=True,
+        ),
+    )
+
+    spawn_calls: list[dict[str, object]] = []
+    stopped_pids: list[int] = []
+
+    def _fake_spawn(profile_dir, **kwargs):
+        spawn_calls.append(kwargs)
+        return BrowserMetadata(
+            pid=os.getpid(),
+            ws_url="ws://127.0.0.1:9444/devtools/browser/2",
+            proxy_url="socks5://127.0.0.1:20170",
+            timezone=kwargs["timezone"],
+            headed=kwargs["headed"],
+        )
+
+    monkeypatch.setattr(cdp_mod, "spawn_cdp_browser", _fake_spawn)
+    monkeypatch.setattr(cdp_mod, "stop_browser_process", lambda pid: stopped_pids.append(pid))
+
+    # 1. Credential-redacted reuse when CDP endpoint is alive and headed matches
+    monkeypatch.setattr(cdp_mod, "is_cdp_endpoint_alive", lambda ws, timeout_s=1.0: True)
+    reused = cdp_mod.ensure_cdp_browser(
+        pdir,
+        proxy_url=raw_proxy,
+        timezone="America/New_York",
+        headed=True,
+        browser_binary="/usr/bin/google-chrome",
+        extra_args=None,
+    )
+    assert reused.ws_url == "ws://127.0.0.1:9333/devtools/browser/1"
+    assert spawn_calls == []
+    assert stopped_pids == []
+
+    # 2. Dead CDP endpoint triggers stop + respawn
+    monkeypatch.setattr(cdp_mod, "is_cdp_endpoint_alive", lambda ws, timeout_s=1.0: False)
+    respawned = cdp_mod.ensure_cdp_browser(
+        pdir,
+        proxy_url=raw_proxy,
+        timezone="America/New_York",
+        headed=True,
+        browser_binary="/usr/bin/google-chrome",
+        extra_args=None,
+    )
+    assert respawned.ws_url == "ws://127.0.0.1:9444/devtools/browser/2"
+    assert len(spawn_calls) == 1
+    assert stopped_pids == [os.getpid()]
+
+    # 3. Headed mismatch also triggers stop + respawn
+    write_browser_metadata(pdir, respawned)
+    monkeypatch.setattr(cdp_mod, "is_cdp_endpoint_alive", lambda ws, timeout_s=1.0: True)
+    respawned_headless = cdp_mod.ensure_cdp_browser(
+        pdir,
+        proxy_url=raw_proxy,
+        timezone="America/New_York",
+        headed=False,
+        browser_binary="/usr/bin/google-chrome",
+        extra_args=None,
+    )
+    assert respawned_headless.headed is False
+    assert len(spawn_calls) == 2
+
+
+def test_prepare_page_webrtc_js_patch_toggle():
+    from gemdelegate.backend import PlaywrightBackend
+
+    init_scripts: list[str] = []
+    cdp_calls: list[tuple[str, dict[str, str]]] = []
+
+    class _FakeCDP:
+        async def send(self, method: str, params: dict[str, str]) -> None:
+            cdp_calls.append((method, params))
+
+    class _FakePage:
+        async def add_init_script(self, script: str) -> None:
+            init_scripts.append(script)
+
+    class _FakeCtx:
+        async def new_page(self) -> _FakePage:
+            return _FakePage()
+
+        async def new_cdp_session(self, page: object) -> _FakeCDP:
+            return _FakeCDP()
+
+    class _FakeBrowser:
+        contexts = [_FakeCtx()]
+
+    be = PlaywrightBackend()
+    asyncio.run(be._prepare_page(_FakeBrowser(), "America/New_York"))
+    assert init_scripts == []
+    assert cdp_calls == [("Emulation.setTimezoneOverride", {"timezoneId": "America/New_York"})]
+
+    asyncio.run(be._prepare_page(_FakeBrowser(), "America/New_York", webrtc_js_patch=True))
+    assert init_scripts == [WEBRTC_DISABLE_INIT_SCRIPT]
+
+
+def test_probe_auth_respects_keep_alive(monkeypatch, tmp_path):
+    import sys
+    import types
+
+    import gemdelegate.backend as be_mod
+    from gemdelegate.locking import BrowserMetadata
+
+    shutdown_calls: list[tuple[object, int]] = []
+    ensure_headed: list[bool] = []
+
+    class _FakePage:
+        async def goto(self, *a: object, **kw: object) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    class _FakeBrowser:
+        async def close(self) -> None:
+            return None
+
+    class _FakeChromium:
+        executable_path = "/fake/chrome"
+
+        async def connect_over_cdp(self, ws_url: str) -> _FakeBrowser:
+            return _FakeBrowser()
+
+    class _FakePW:
+        chromium = _FakeChromium()
+
+        async def __aenter__(self) -> _FakePW:
+            return self
+
+        async def __aexit__(self, *a: object) -> None:
+            return None
+
+    fake_mod = types.ModuleType("playwright.async_api")
+    fake_mod.async_playwright = lambda: _FakePW()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "playwright.async_api", fake_mod)
+
+    def _fake_ensure(pdir, **kwargs):
+        ensure_headed.append(bool(kwargs["headed"]))
+        return BrowserMetadata(pid=1, ws_url="ws://127.0.0.1:9222/1", proxy_url="socks5://127.0.0.1:1", timezone="UTC")
+
+    monkeypatch.setattr(be_mod, "ensure_cdp_browser", _fake_ensure)
+
+    be = be_mod.PlaywrightBackend()
+
+    async def _fake_prepare(browser, tz, *, webrtc_js_patch=False):
+        return _FakePage()
+
+    async def _fake_first_visible(page, selectors, timeout_ms=3000):
+        return None if selectors == be.selectors.sign_in_indicator else object()
+
+    monkeypatch.setattr(be, "_prepare_page", _fake_prepare)
+    monkeypatch.setattr(be, "_first_visible", _fake_first_visible)
+    monkeypatch.setattr(be, "shutdown_if_idle", lambda pdir, mc: shutdown_calls.append((pdir, mc)))
+
+    ok_keep = asyncio.run(
+        be.probe_auth(
+            profile_dir=tmp_path,
+            proxy_url="socks5://127.0.0.1:1",
+            timezone="UTC",
+            max_concurrency=1,
+            keep_alive=True,
+            headed=True,
+        )
+    )
+    assert ok_keep is True
+    assert shutdown_calls == []
+    assert ensure_headed == [True]
+
+    ok_stop = asyncio.run(
+        be.probe_auth(
+            profile_dir=tmp_path,
+            proxy_url="socks5://127.0.0.1:1",
+            timezone="UTC",
+            max_concurrency=1,
+            keep_alive=False,
+            headed=False,
+        )
+    )
+    assert ok_stop is True
+    assert len(shutdown_calls) == 1
+    assert ensure_headed == [True, False]

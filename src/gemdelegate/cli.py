@@ -16,6 +16,7 @@ from typer._click.core import Exit as _ClickExit
 from typer._click.exceptions import ClickException, NoArgsIsHelpError, UsageError
 
 from . import __version__
+from .browser_cdp import close_profile_browser, is_cdp_endpoint_alive
 from .cli_catalog import register_cli_help_catalog
 from .cli_help import RichHelpGroup
 from .cli_profile import (
@@ -27,9 +28,10 @@ from .cli_profile import (
     is_no_color,
     profile_app,
 )
-from .config import Config, load_config
+from .config import Config, load_config, resolve_profile_dir
 from .doctor import run_doctor
 from .errors import EXIT_ERROR, GemdelegateError
+from .locking import active_slot_count, read_browser_metadata
 from .login import run_login
 from .output import (
     emit_ask_result,
@@ -44,7 +46,7 @@ from .pool import resolve_profile_for_status
 from .proxy import resolve_proxy_url, verify_proxy_running
 from .runner import AskResult, StatusResult, execute_ask, execute_status
 from .safety import read_identity_marker
-from .timezone import resolve_expected_timezone, verify_timezone
+from .timezone import resolve_expected_country, resolve_expected_timezone, verify_timezone
 
 
 class Shell(StrEnum):
@@ -67,6 +69,14 @@ app = typer.Typer(
     ),
 )
 app.add_typer(profile_app, name="profile")
+
+browser_app = typer.Typer(
+    cls=RichHelpGroup,
+    no_args_is_help=True,
+    context_settings={"help_option_names": ["-h", "--help"]},
+    help="Inspect and stop long-lived profile browser processes.",
+)
+app.add_typer(browser_app, name="browser")
 
 completions_app = typer.Typer(
     cls=RichHelpGroup,
@@ -129,7 +139,10 @@ def ask_cmd(
     timezone: Annotated[str | None, typer.Option("--timezone", help="Expected IANA timezone")] = None,
     refresh_timezone: Annotated[bool, typer.Option("--refresh-timezone", help="Bypass GeoIP timezone cache")] = False,
     timeout: Annotated[float | None, typer.Option("--timeout", help="Response timeout in seconds")] = None,
-    headed: Annotated[bool, typer.Option("--headed", help="Launch visible browser window")] = False,
+    headed: Annotated[
+        bool | None,
+        typer.Option("--headed/--headless", help="Run visible (default) or headless browser"),
+    ] = None,
     stream: Annotated[bool, typer.Option("--stream", help="Stream response deltas")] = False,
     output: OutputOpt = None,
     as_json: JsonFlag = False,
@@ -208,7 +221,8 @@ def login_cmd(
     proxy_url = resolve_proxy_url(proxy, prof, cfg)
     verify_proxy_running(proxy_url, timeout_s=cfg.proxy.connect_timeout_s)
     expected_tz = resolve_expected_timezone(timezone, prof, cfg)
-    tz_res = verify_timezone(proxy_url, expected_tz, cfg, refresh=refresh_timezone)
+    expected_country = resolve_expected_country(prof, cfg)
+    tz_res = verify_timezone(proxy_url, expected_tz, cfg, expected_country=expected_country, refresh=refresh_timezone)
     run_login(
         name,
         pdir,
@@ -294,6 +308,106 @@ def schema_cmd(no_color: NoColor = False) -> None:
         },
     }
     print(json.dumps(payload, indent=2))
+
+
+@browser_app.command("status")
+def browser_status_cmd(
+    profile: Annotated[
+        str | None,
+        typer.Option("--profile", "-p", help="Profile name (omit for all)", autocompletion=complete_profiles),
+    ] = None,
+    as_json: JsonFlag = False,
+    no_color: NoColor = False,
+) -> None:
+    """Show running CDP browser status for one or all configured profiles."""
+    cfg = load_config()
+    if profile is not None:
+        if profile not in cfg.profiles:
+            raise GemdelegateError(
+                "PROFILE_NOT_FOUND",
+                f"profile {profile!r} does not exist",
+                "run `gmd profile list` to see available profiles",
+            )
+        targets = [(profile, cfg.profiles[profile])]
+    else:
+        targets = list(cfg.profiles.items())
+
+    rows: list[dict[str, Any]] = []
+    for name, prof in targets:
+        pdir = resolve_profile_dir(name, prof)
+        meta = read_browser_metadata(pdir)
+        cdp_alive = is_cdp_endpoint_alive(meta.ws_url) if meta is not None else False
+        rows.append(
+            {
+                "profile": name,
+                "running": meta is not None,
+                "pid": meta.pid if meta is not None else None,
+                "headed": meta.headed if meta is not None else None,
+                "cdp_alive": cdp_alive,
+                "proxy_url": meta.proxy_url if meta is not None else "",
+                "timezone": meta.timezone if meta is not None else "",
+                "active_slots": active_slot_count(pdir, prof.max_concurrency),
+            }
+        )
+    if as_json:
+        print(json.dumps(rows, indent=2))
+    elif not rows:
+        print("No profiles configured.")
+    else:
+        emit_records(rows, "table", no_color=is_no_color())
+
+
+@browser_app.command("stop")
+def browser_stop_cmd(
+    profile: Annotated[
+        str | None,
+        typer.Option("--profile", "-p", help="Profile name", autocompletion=complete_profiles),
+    ] = None,
+    stop_all: Annotated[
+        bool,
+        typer.Option("--all", help="Stop browsers for all configured profiles"),
+    ] = False,
+    as_json: JsonFlag = False,
+    no_color: NoColor = False,
+) -> None:
+    """Stop the long-lived CDP browser process for a profile (or all profiles)."""
+    cfg = load_config()
+    if stop_all:
+        targets = list(cfg.profiles.items())
+    elif profile is not None:
+        if profile not in cfg.profiles:
+            raise GemdelegateError(
+                "PROFILE_NOT_FOUND",
+                f"profile {profile!r} does not exist",
+                "run `gmd profile list` to see available profiles",
+            )
+        targets = [(profile, cfg.profiles[profile])]
+    elif cfg.default_profile and cfg.default_profile in cfg.profiles:
+        targets = [(cfg.default_profile, cfg.profiles[cfg.default_profile])]
+    else:
+        raise GemdelegateError(
+            "NO_PROFILE_AVAILABLE",
+            "no profile specified and no default profile configured",
+            "pass --profile <name> or --all",
+        )
+
+    results: list[dict[str, Any]] = []
+    for name, prof in targets:
+        pdir = resolve_profile_dir(name, prof)
+        was_running = read_browser_metadata(pdir) is not None
+        close_profile_browser(pdir)
+        results.append({"profile": name, "stopped": was_running})
+
+    if as_json:
+        print(json.dumps(results, indent=2))
+    elif not results:
+        print("No profiles configured.")
+    else:
+        for item in results:
+            if item["stopped"]:
+                print(f"Stopped browser for '{item['profile']}'.")
+            else:
+                print(f"Browser for '{item['profile']}' was not running.")
 
 
 @completions_app.command("show")

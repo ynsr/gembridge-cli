@@ -20,7 +20,7 @@ from .pool import resolve_and_acquire_profile, resolve_profile_for_status
 from .prompt import prepare_prompt
 from .proxy import redact_proxy_url, resolve_proxy_url, verify_proxy_running
 from .safety import HALT_ERROR_CODES, halt_profile
-from .timezone import resolve_expected_timezone, verify_timezone
+from .timezone import resolve_expected_country, resolve_expected_timezone, verify_timezone
 
 
 class AskResult(NamedTuple):
@@ -76,7 +76,7 @@ def execute_ask(
     cli_timezone: str | None = None,
     refresh_timezone: bool = False,
     timeout_s: float | None = None,
-    headed: bool = False,
+    headed: bool | None = None,
     cwd: Path | None = None,
     stdin: TextIO | None = None,
     backend: GeminiBackend | None = None,
@@ -100,13 +100,16 @@ def execute_ask(
         proxy_url = resolve_proxy_url(cli_proxy, acquired.profile, cfg)
         verify_proxy_running(proxy_url, timeout_s=cfg.proxy.connect_timeout_s)
         expected_tz = resolve_expected_timezone(cli_timezone, acquired.profile, cfg)
+        expected_country = resolve_expected_country(acquired.profile, cfg)
         tz_res = verify_timezone(
             proxy_url,
             expected_tz,
             cfg,
+            expected_country=expected_country,
             refresh=refresh_timezone,
             transport=geoip_transport,
         )
+        use_headed = cfg.browser.headed_default if headed is None else headed
         model = resolve_model(cli_model, acquired.profile)
         if on_start is not None:
             on_start(model, acquired.name, acquired.profile.type, prepared.repo_path)
@@ -135,12 +138,14 @@ def execute_ask(
                     timeout_s=timeout_s if timeout_s is not None else float(cfg.limits.timeout_s),
                     poll_interval_ms=cfg.limits.poll_interval_ms,
                     settle_ms=cfg.limits.settle_ms,
-                    headed=headed,
+                    headed=use_headed,
                     max_concurrency=acquired.profile.max_concurrency,
                     browser_binary=acquired.profile.browser_binary,
                     extra_args=acquired.profile.extra_args,
                     password_store=acquired.profile.password_store,
                     forbidden_emails_sha256=cfg.forbidden_emails_sha256,
+                    webrtc_js_patch=cfg.browser.webrtc_js_patch,
+                    keep_alive=cfg.browser.keep_alive,
                     on_delta=delta_cb,
                 )
             )
@@ -174,7 +179,7 @@ def execute_ask(
         )
     finally:
         acquired.lease.release()
-        if be is not None:
+        if be is not None and not cfg.browser.keep_alive:
             be.shutdown_if_idle(acquired.profile_dir, acquired.profile.max_concurrency)
 
 
@@ -192,7 +197,15 @@ def execute_status(
     proxy_url = resolve_proxy_url(cli_proxy, prof, cfg)
     verify_proxy_running(proxy_url, timeout_s=cfg.proxy.connect_timeout_s)
     expected_tz = resolve_expected_timezone(cli_timezone, prof, cfg)
-    tz_res = verify_timezone(proxy_url, expected_tz, cfg, refresh=refresh_timezone, transport=geoip_transport)
+    expected_country = resolve_expected_country(prof, cfg)
+    tz_res = verify_timezone(
+        proxy_url,
+        expected_tz,
+        cfg,
+        expected_country=expected_country,
+        refresh=refresh_timezone,
+        transport=geoip_transport,
+    )
     be = backend or PlaywrightBackend(cfg.selectors)
     auth = asyncio.run(
         be.probe_auth(
@@ -203,6 +216,9 @@ def execute_status(
             browser_binary=prof.browser_binary,
             extra_args=prof.extra_args,
             password_store=prof.password_store,
+            headed=cfg.browser.headed_default,
+            keep_alive=cfg.browser.keep_alive,
+            webrtc_js_patch=cfg.browser.webrtc_js_patch,
         )
     )
     slots = active_slot_count(pdir, prof.max_concurrency)

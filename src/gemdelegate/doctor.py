@@ -11,11 +11,11 @@ from typing import Any
 import httpx
 
 from .backend import GeminiBackend, PlaywrightBackend
-from .browser_cdp import resolve_browser_binary
+from .browser_cdp import check_brave_fingerprinting_note, resolve_browser_binary
 from .config import Config, ProfileConfig, resolve_profile_dir
 from .errors import GemdelegateError
-from .proxy import resolve_proxy_url, verify_proxy_running
-from .timezone import resolve_expected_timezone, verify_timezone
+from .proxy import redact_proxy_url, resolve_proxy_url, verify_proxy_running
+from .timezone import resolve_expected_country, resolve_expected_timezone, verify_timezone
 
 _REQUIRED_DEPS = (
     "typer",
@@ -104,16 +104,25 @@ def run_doctor(
     picked = _pick_profile(cfg)
     prof_cfg = picked[1] if picked else None
 
+    chromium_chk = _check_chromium(picked)
     checks: list[dict[str, Any]] = [
         _check_deps(),
-        _check_chromium(picked),
-        {
-            "name": "config",
-            "ok": True,
-            "detail": f"{len(cfg.profiles)} profile(s) configured",
-        },
-        _check_profile_permissions(cfg),
+        chromium_chk,
     ]
+    if chromium_chk["ok"]:
+        brave_note = check_brave_fingerprinting_note(str(chromium_chk["detail"]))
+        if brave_note:
+            checks.append({"name": "brave_fingerprint", "ok": True, "detail": brave_note})
+    checks.extend(
+        [
+            {
+                "name": "config",
+                "ok": True,
+                "detail": f"{len(cfg.profiles)} profile(s) configured",
+            },
+            _check_profile_permissions(cfg),
+        ]
+    )
 
     if picked is None:
         checks.append(
@@ -130,7 +139,7 @@ def run_doctor(
         proxy_url = resolve_proxy_url(None, prof_cfg, cfg)
         verify_proxy_running(proxy_url, timeout_s=cfg.proxy.connect_timeout_s)
         proxy_ok = True
-        checks.append({"name": "proxy", "ok": True, "detail": proxy_url})
+        checks.append({"name": "proxy", "ok": True, "detail": redact_proxy_url(proxy_url)})
     except GemdelegateError as exc:
         checks.append({"name": "proxy", "ok": False, "detail": exc.message})
 
@@ -138,19 +147,23 @@ def run_doctor(
     if proxy_ok:
         try:
             expected_tz = resolve_expected_timezone(None, prof_cfg, cfg)
+            expected_country = resolve_expected_country(prof_cfg, cfg)
             tz_res = verify_timezone(
                 proxy_url,
                 expected_tz,
                 cfg,
+                expected_country=expected_country,
                 refresh=refresh_timezone,
                 transport=geoip_transport,
             )
             active_tz = tz_res.active_tz
+            country_part = f", country={tz_res.country}" if tz_res.country else ""
+            tz_detail = f"{tz_res.active_tz} (detected={tz_res.detected_tz}, source={tz_res.source}{country_part})"
             checks.append(
                 {
                     "name": "timezone",
                     "ok": True,
-                    "detail": f"{tz_res.active_tz} (detected={tz_res.detected_tz}, source={tz_res.source})",
+                    "detail": tz_detail,
                 }
             )
         except GemdelegateError as exc:
@@ -170,6 +183,9 @@ def run_doctor(
                     browser_binary=prof.browser_binary,
                     extra_args=prof.extra_args,
                     password_store=prof.password_store,
+                    headed=cfg.browser.headed_default,
+                    keep_alive=cfg.browser.keep_alive,
+                    webrtc_js_patch=cfg.browser.webrtc_js_patch,
                 )
             )
             checks.append(

@@ -147,8 +147,13 @@ def test_resolve_profile_dir_custom_and_state_dir(monkeypatch, tmp_path):
         "[proxy]\nconnect_timeout_s = 0\n",
         "[proxy]\nconnect_timeout_s = 61\n",
         "[proxy]\ntz_check_interval_s = -1\n",
+        "[proxy]\nexpected_country = \"USA\"\n",
+        "[proxy]\nexpected_country = \"1\"\n",
+        "[proxy]\nexpected_country = \"\"\n",
         "[profiles.bad]\ntype = \"free\"\nmax_concurrency = 0\n",
         "[profiles.bad]\ntype = \"free\"\nmax_concurrency = 4\n",
+        "[profiles.bad]\ntype = \"free\"\nexpected_country = \"12\"\n",
+        "[browser]\nunknown_key = true\n",
     ],
 )
 def test_range_validators_reject_out_of_bounds(monkeypatch, tmp_path, toml_body):
@@ -159,3 +164,27 @@ def test_range_validators_reject_out_of_bounds(monkeypatch, tmp_path, toml_body)
     with pytest.raises(GemdelegateError) as exc_info:
         load_config()
     assert exc_info.value.code == "CONFIG_ERROR"
+
+
+def test_expected_country_normalization_and_browser_config_defaults(monkeypatch, tmp_path):
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "config.toml").write_text(
+        '[proxy]\nexpected_country = " us "\n\n'
+        '[browser]\nheaded_default = false\nkeep_alive = false\nwebrtc_js_patch = true\n\n'
+        '[profiles.p1]\ntype = "paid"\nexpected_country = "de"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(cfg_dir))
+    cfg = load_config()
+    assert cfg.proxy.expected_country == "US"
+    assert cfg.profiles["p1"].expected_country == "DE"
+    assert cfg.browser.headed_default is False
+    assert cfg.browser.keep_alive is False
+    assert cfg.browser.webrtc_js_patch is True
+
+    default_cfg = Config()
+    assert default_cfg.browser.headed_default is True
+    assert default_cfg.browser.keep_alive is True
+    assert default_cfg.browser.webrtc_js_patch is False
+    assert default_cfg.proxy.expected_country is None

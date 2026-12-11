@@ -23,6 +23,25 @@ class TimezoneResult(NamedTuple):
     expected_tz: str
     source: str
     ip: str
+    country: str = ""
+    expected_country: str | None = None
+
+
+def resolve_expected_country(
+    profile: ProfileConfig | None,
+    cfg: Config,
+    env: Mapping[str, str] | None = None,
+) -> str | None:
+    environ = env if env is not None else os.environ
+    candidates = (
+        environ.get("GEMDELEGATE_COUNTRY"),
+        profile.expected_country if profile else None,
+        cfg.proxy.expected_country,
+    )
+    for item in candidates:
+        if item and item.strip():
+            return item.strip().upper()
+    return None
 
 
 def resolve_expected_timezone(
@@ -44,9 +63,9 @@ def resolve_expected_timezone(
     return "America/New_York"
 
 
-def _extract_tz_and_ip(payload: Any) -> tuple[str, str]:
+def _extract_geoip(payload: Any) -> tuple[str, str, str]:
     if not isinstance(payload, dict):
-        return "", ""
+        return "", "", ""
     ip = str(payload.get("ip") or payload.get("query") or "")
     tz_val = payload.get("timezone")
     if isinstance(tz_val, dict):
@@ -55,7 +74,9 @@ def _extract_tz_and_ip(payload: Any) -> tuple[str, str]:
         tz = tz_val
     else:
         tz = str(payload.get("time_zone") or "")
-    return tz.strip(), ip.strip()
+    raw_country = payload.get("country_code") or payload.get("countryCode") or ""
+    country = str(raw_country).strip().upper()
+    return tz.strip(), ip.strip(), country
 
 
 def _query_geoip(
@@ -63,7 +84,7 @@ def _query_geoip(
     geoip_urls: list[str],
     timeout_s: float,
     transport: httpx.BaseTransport | None,
-) -> tuple[str, str]:
+) -> tuple[str, str, str]:
     client_kwargs: dict[str, Any] = {"timeout": timeout_s}
     if transport is not None:
         client_kwargs["transport"] = transport
@@ -77,9 +98,9 @@ def _query_geoip(
                 if resp.status_code != 200:
                     errors.append(f"{url}: HTTP {resp.status_code}")
                     continue
-                tz, ip = _extract_tz_and_ip(resp.json())
+                tz, ip, country = _extract_geoip(resp.json())
                 if tz:
-                    return tz, ip
+                    return tz, ip, country
                 errors.append(f"{url}: missing timezone field")
             except Exception as exc:
                 errors.append(f"{url}: {exc}")
@@ -105,6 +126,7 @@ def verify_timezone(
     expected_tz: str,
     cfg: Config,
     *,
+    expected_country: str | None = None,
     refresh: bool = False,
     transport: httpx.BaseTransport | None = None,
     now: float | None = None,
@@ -114,9 +136,11 @@ def verify_timezone(
     cache_path = sdir / "tz_cache.json"
     lock_path = sdir / ".tz.lock"
     ts = now if now is not None else time.time()
+    exp_country = expected_country.strip().upper() if expected_country and expected_country.strip() else None
 
     detected_tz = ""
     ip = ""
+    country = ""
     source = "live"
 
     cache_key = redact_proxy_url(proxy_url)
@@ -124,6 +148,7 @@ def verify_timezone(
         cache = _read_cache(cache_path)
         entry = cache.get(cache_key)
         checked_at = entry.get("checked_at") if isinstance(entry, dict) else None
+        cached_country = str(entry.get("country", "")).strip().upper() if isinstance(entry, dict) else ""
         if (
             not refresh
             and isinstance(entry, dict)
@@ -131,20 +156,28 @@ def verify_timezone(
             and not isinstance(checked_at, bool)
             and (ts - float(checked_at)) < cfg.proxy.tz_check_interval_s
             and entry.get("tz")
+            and (exp_country is None or bool(cached_country))
         ):
             detected_tz = str(entry["tz"])
             ip = str(entry.get("ip", ""))
+            country = cached_country
             source = "cache"
         else:
-            detected_tz, ip = _query_geoip(
+            detected_tz, ip, country = _query_geoip(
                 proxy_url,
                 cfg.proxy.geoip_urls,
                 max(cfg.proxy.connect_timeout_s, 5.0),
                 transport,
             )
-            cache[cache_key] = {"tz": detected_tz, "ip": ip, "checked_at": ts}
+            cache[cache_key] = {"tz": detected_tz, "ip": ip, "country": country, "checked_at": ts}
             cache_path.write_text(json.dumps(cache, indent=2), encoding="utf-8")
 
+    if exp_country is not None and (not country or country.upper() != exp_country):
+        raise GemdelegateError(
+            "COUNTRY_MISMATCH",
+            f"proxy exit country {country or 'unknown'!r} (IP {ip or 'unknown'}) != expected {exp_country!r}",
+            "update your proxy exit node or adjust expected_country / GEMDELEGATE_COUNTRY",
+        )
     if cfg.proxy.timezone_mode == "strict" and detected_tz != expected_tz:
         raise GemdelegateError(
             "TIMEZONE_MISMATCH",
@@ -158,4 +191,6 @@ def verify_timezone(
         expected_tz=expected_tz,
         source=source,
         ip=ip,
+        country=country,
+        expected_country=exp_country,
     )

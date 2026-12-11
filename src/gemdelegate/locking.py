@@ -21,6 +21,7 @@ class BrowserMetadata(pydantic.BaseModel):
     ws_url: str
     proxy_url: str
     timezone: str
+    headed: bool = True
 
 
 class SlotLease:

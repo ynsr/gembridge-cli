@@ -36,6 +36,10 @@ def register_cli_help_catalog() -> None:
                 "Manage Gemini browser profiles.",
                 "profile add -> profile list -> profile show -> profile use/rotate -> profile resume -> profile remove",
             ),
+            "browser": GroupMeta(
+                "Inspect and stop long-lived profile browser processes.",
+                "browser status -> browser stop",
+            ),
             "completions": GroupMeta(
                 "Generate shell completion scripts.",
                 "completions show bash|zsh|fish",
@@ -48,7 +52,7 @@ def register_cli_help_catalog() -> None:
                 safety=("mutates-remote",),
                 key_flags=(
                     "--file/-f/--prompt-file, --repo/--repo-path, --profile/-p,"
-                    " --model/-m, --stream, --output/-o, --json"
+                    " --model/-m, --headed/--headless, --stream, --output/-o, --json"
                 ),
                 examples=(
                     "gemdelegate ask 'Hello'",
@@ -83,6 +87,7 @@ def register_cli_help_catalog() -> None:
                 examples=("gemdelegate schema",),
             ),
             "profile": HelpMeta(summary="Manage browser profiles.", panel="Management"),
+            "browser": HelpMeta(summary="Inspect and stop long-lived profile browsers.", panel="Management"),
             "completions": HelpMeta(summary="Generate shell completion scripts.", panel="Management"),
             "profile list": HelpMeta(
                 summary="List configured browser profiles.",
@@ -129,6 +134,21 @@ def register_cli_help_catalog() -> None:
                 examples=(
                     "gemdelegate profile remove demo --dry-run",
                     "gemdelegate profile remove demo --yes",
+                ),
+            ),
+            "browser status": HelpMeta(
+                summary="Show running CDP browser status for one or all profiles.",
+                safety=("read-only",),
+                key_flags="--profile/-p, --json",
+                examples=("gmd browser status --json",),
+            ),
+            "browser stop": HelpMeta(
+                summary="Stop the long-lived CDP browser process for a profile or all profiles.",
+                safety=("mutates-local", "idempotent"),
+                key_flags="--profile/-p, --all, --json",
+                examples=(
+                    "gmd browser stop --profile work",
+                    "gmd browser stop --all --json",
                 ),
             ),
             "completions show": HelpMeta(

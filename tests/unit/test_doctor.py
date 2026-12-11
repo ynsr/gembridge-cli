@@ -114,3 +114,44 @@ def test_doctor_fails_on_zero_profiles_bad_perms_and_missing_chromium(monkeypatc
     assert ok_bad is False
     assert any(c["name"] == "profile_perms" and c["ok"] is False for c in checks_bad)
     assert stat.S_IMODE(bad_dir.stat().st_mode) == 0o755
+
+
+def test_doctor_redacts_proxy_shows_country_and_brave_advisory(monkeypatch, tmp_path):
+    monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("GEMDELEGATE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
+    fake_brave = tmp_path / "brave-browser"
+    fake_brave.write_text("#!/bin/sh\n", encoding="utf-8")
+    pdir = tmp_path / "data" / "profiles" / "p1"
+    pdir.mkdir(parents=True, mode=0o700)
+    srv, port = _start_socks5_stub()
+    try:
+        cfg = Config(
+            default_profile="p1",
+            profiles={
+                "p1": ProfileConfig(
+                    type="paid",
+                    user_data_dir=str(pdir),
+                    browser_binary=str(fake_brave),
+                    expected_country="US",
+                )
+            },
+        )
+        cfg.proxy.url = f"socks5://alice:supersecret@127.0.0.1:{port}"
+        cfg.proxy.timezone = "America/New_York"
+        transport = httpx.MockTransport(
+            lambda _req: httpx.Response(
+                200,
+                json={"ip": "1.2.3.4", "timezone": "America/New_York", "country_code": "US"},
+            )
+        )
+        ok, checks = run_doctor(cfg, backend=FakeBackend(authenticated=True), geoip_transport=transport)
+        assert ok is True
+        by_name = {c["name"]: c for c in checks}
+        assert "alice" not in by_name["proxy"]["detail"]
+        assert "supersecret" not in by_name["proxy"]["detail"]
+        assert "country=US" in by_name["timezone"]["detail"]
+        assert by_name["brave_fingerprint"]["ok"] is True
+        assert "Brave" in by_name["brave_fingerprint"]["detail"]
+    finally:
+        srv.close()

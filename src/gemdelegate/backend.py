@@ -71,6 +71,7 @@ class GeminiBackend(ABC):
         chat_url: str | None, timeout_s: float, poll_interval_ms: int, settle_ms: int, headed: bool,
         max_concurrency: int, browser_binary: str = "", extra_args: list[str] | None = None,
         password_store: str = "auto", forbidden_emails_sha256: list[str] | None = None,
+        webrtc_js_patch: bool = False, keep_alive: bool = True,
         on_delta: Callable[[str], None] | None = None,
     ) -> AskResponse: ...
 
@@ -78,7 +79,8 @@ class GeminiBackend(ABC):
     async def probe_auth(
         self, *, profile_dir: Path, proxy_url: str, timezone: str, max_concurrency: int,
         browser_binary: str = "", extra_args: list[str] | None = None,
-        password_store: str = "basic",
+        password_store: str = "basic", headed: bool = True, keep_alive: bool = True,
+        webrtc_js_patch: bool = False,
     ) -> bool: ...
 
     @abstractmethod
@@ -121,9 +123,20 @@ class FakeBackend(GeminiBackend):
         chat_url: str | None, timeout_s: float, poll_interval_ms: int, settle_ms: int, headed: bool,
         max_concurrency: int, browser_binary: str = "", extra_args: list[str] | None = None,
         password_store: str = "auto", forbidden_emails_sha256: list[str] | None = None,
+        webrtc_js_patch: bool = False, keep_alive: bool = True,
         on_delta: Callable[[str], None] | None = None,
     ) -> AskResponse:
-        self.calls.append({"prompt": prompt, "model": model, "proxy_url": proxy_url, "timezone": timezone})
+        self.calls.append(
+            {
+                "prompt": prompt,
+                "model": model,
+                "proxy_url": proxy_url,
+                "timezone": timezone,
+                "headed": headed,
+                "webrtc_js_patch": webrtc_js_patch,
+                "keep_alive": keep_alive,
+            }
+        )
         if self.fail_before_stream is not None:
             raise self.fail_before_stream
         if not self.authenticated:
@@ -140,7 +153,8 @@ class FakeBackend(GeminiBackend):
     async def probe_auth(
         self, *, profile_dir: Path, proxy_url: str, timezone: str, max_concurrency: int,
         browser_binary: str = "", extra_args: list[str] | None = None,
-        password_store: str = "basic",
+        password_store: str = "basic", headed: bool = True, keep_alive: bool = True,
+        webrtc_js_patch: bool = False,
     ) -> bool:
         return self.authenticated
 
@@ -193,10 +207,11 @@ class PlaywrightBackend(GeminiBackend):
                     return True
         return False
 
-    async def _prepare_page(self, browser: Any, timezone: str) -> Any:
+    async def _prepare_page(self, browser: Any, timezone: str, *, webrtc_js_patch: bool = False) -> Any:
         ctx = browser.contexts[0] if browser.contexts else await browser.new_context()
         page = await ctx.new_page()
-        await page.add_init_script(WEBRTC_DISABLE_INIT_SCRIPT)
+        if webrtc_js_patch:
+            await page.add_init_script(WEBRTC_DISABLE_INIT_SCRIPT)
         cdp = await ctx.new_cdp_session(page)
         await cdp.send("Emulation.setTimezoneOverride", {"timezoneId": timezone})
         return page
@@ -320,6 +335,7 @@ class PlaywrightBackend(GeminiBackend):
         chat_url: str | None, timeout_s: float, poll_interval_ms: int, settle_ms: int, headed: bool,
         max_concurrency: int, browser_binary: str = "", extra_args: list[str] | None = None,
         password_store: str = "auto", forbidden_emails_sha256: list[str] | None = None,
+        webrtc_js_patch: bool = False, keep_alive: bool = True,
         on_delta: Callable[[str], None] | None = None,
     ) -> AskResponse:
         from playwright.async_api import async_playwright
@@ -340,7 +356,7 @@ class PlaywrightBackend(GeminiBackend):
             )
             browser = await p.chromium.connect_over_cdp(meta.ws_url)
             try:
-                page = await self._prepare_page(browser, timezone)
+                page = await self._prepare_page(browser, timezone, webrtc_js_patch=webrtc_js_patch)
                 if hasattr(page, "on"):
                     def _on_response(resp: Any) -> None:
                         status = getattr(resp, "status", 0)
@@ -415,7 +431,8 @@ class PlaywrightBackend(GeminiBackend):
     async def probe_auth(
         self, *, profile_dir: Path, proxy_url: str, timezone: str, max_concurrency: int,
         browser_binary: str = "", extra_args: list[str] | None = None,
-        password_store: str = "basic",
+        password_store: str = "basic", headed: bool = True, keep_alive: bool = True,
+        webrtc_js_patch: bool = False,
     ) -> bool:
         from playwright.async_api import async_playwright
 
@@ -426,7 +443,7 @@ class PlaywrightBackend(GeminiBackend):
                 profile_dir,
                 proxy_url=proxy_url,
                 timezone=timezone,
-                headed=False,
+                headed=headed,
                 browser_binary=exe,
                 extra_args=extra_args,
                 max_concurrency=max_concurrency,
@@ -434,7 +451,7 @@ class PlaywrightBackend(GeminiBackend):
             )
             browser = await p.chromium.connect_over_cdp(meta.ws_url)
             try:
-                page = await self._prepare_page(browser, timezone)
+                page = await self._prepare_page(browser, timezone, webrtc_js_patch=webrtc_js_patch)
                 await page.goto(GEMINI_APP_URL, wait_until="domcontentloaded", timeout=30000)
                 if await self._first_visible(page, self.selectors.sign_in_indicator, timeout_ms=1500) is not None:
                     return False
@@ -445,7 +462,8 @@ class PlaywrightBackend(GeminiBackend):
                         await page.close()
                 with contextlib.suppress(Exception):
                     await browser.close()
-                self.shutdown_if_idle(profile_dir, max_concurrency)
+                if not keep_alive:
+                    self.shutdown_if_idle(profile_dir, max_concurrency)
 
     async def headed_login(
         self, *, profile_dir: Path, proxy_url: str, timezone: str, timeout_s: float,

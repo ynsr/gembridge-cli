@@ -199,3 +199,76 @@ def test_import_brave_removed_and_profile_list_flags_legacy_imported(monkeypatch
     assert rows["fresh"]["identity"] == "side@example.com"
     assert rows["legacy-brave"]["imported"] is True
     assert rows["legacy-brave"]["browser_binary"] == "/usr/bin/brave-browser"
+
+
+def test_ask_headed_headless_flag_and_browser_commands(monkeypatch, tmp_path):
+    import os
+
+    from gemdelegate import cli as cli_mod
+    from gemdelegate.config import add_profile
+    from gemdelegate.locking import BrowserMetadata, write_browser_metadata
+    from gemdelegate.runner import AskResult
+
+    monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("GEMDELEGATE_DATA_DIR", str(tmp_path / "data"))
+
+    # Test --headed / --headless / omitted on ask
+    seen_headed: list[bool | None] = []
+
+    def _fake_ask(cfg, **kwargs):
+        seen_headed.append(kwargs.get("headed"))
+        return AskResult(
+            response="ok",
+            model=None,
+            profile="work",
+            profile_type="paid",
+            chat_url="https://gemini.google.com/app/1",
+            repo_path=None,
+            elapsed_ms=1,
+            completed_at="2026-12-11T00:00:00Z",
+        )
+
+    monkeypatch.setattr(cli_mod, "execute_ask", _fake_ask)
+    assert runner.invoke(app, ["ask", "hi"]).exit_code == 0
+    assert runner.invoke(app, ["ask", "--headed", "hi"]).exit_code == 0
+    assert runner.invoke(app, ["ask", "--headless", "hi"]).exit_code == 0
+    assert seen_headed == [None, True, False]
+
+    # Test browser status & browser stop
+    _, pdir = add_profile("work", "paid", set_default=True)
+    add_profile("other", "free")
+    write_browser_metadata(
+        pdir,
+        BrowserMetadata(
+            pid=os.getpid(),
+            ws_url="ws://127.0.0.1:9222/devtools/browser/abc",
+            proxy_url="socks5://127.0.0.1:20170",
+            timezone="America/New_York",
+            headed=True,
+        ),
+    )
+
+    monkeypatch.setattr(cli_mod, "is_cdp_endpoint_alive", lambda ws: True)
+    res_status = runner.invoke(app, ["browser", "status", "--json"])
+    assert res_status.exit_code == 0
+    st_rows = {r["profile"]: r for r in json.loads(res_status.stdout)}
+    assert st_rows["work"]["running"] is True
+    assert st_rows["work"]["headed"] is True
+    assert st_rows["work"]["cdp_alive"] is True
+    assert st_rows["other"]["running"] is False
+
+    res_status_one = runner.invoke(app, ["browser", "status", "--profile", "work", "--json"])
+    assert res_status_one.exit_code == 0
+    assert len(json.loads(res_status_one.stdout)) == 1
+
+    stopped_dirs: list[object] = []
+    monkeypatch.setattr(cli_mod, "close_profile_browser", lambda d: stopped_dirs.append(d))
+    res_stop = runner.invoke(app, ["browser", "stop", "--profile", "work", "--json"])
+    assert res_stop.exit_code == 0
+    stop_data = json.loads(res_stop.stdout)
+    assert stop_data == [{"profile": "work", "stopped": True}]
+    assert stopped_dirs == [pdir]
+
+    res_stop_all = runner.invoke(app, ["browser", "stop", "--all", "--json"])
+    assert res_stop_all.exit_code == 0
+    assert len(json.loads(res_stop_all.stdout)) == 2

@@ -13,6 +13,7 @@ import time
 import urllib.request
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from .errors import GemdelegateError
 from .locking import (
@@ -24,6 +25,7 @@ from .locking import (
     read_browser_metadata,
     write_browser_metadata,
 )
+from .proxy import redact_proxy_url
 
 BASE_LAUNCH_ARGS = [
     "--password-store=basic",
@@ -164,6 +166,32 @@ def probe_cdp_ws_url(port: int, timeout_s: float = 1.0) -> str:
         return str(info.get("webSocketDebuggerUrl") or "")
 
 
+def is_cdp_endpoint_alive(ws_url: str, timeout_s: float = 1.0) -> bool:
+    """Return True if the loopback CDP endpoint referenced by ws_url responds to /json/version."""
+    try:
+        parsed = urlparse(ws_url)
+        host = (parsed.hostname or "").lower()
+        port = parsed.port
+    except ValueError:
+        return False
+    if host not in {"127.0.0.1", "localhost", "::1"} or port is None:
+        return False
+    try:
+        return bool(probe_cdp_ws_url(port, timeout_s=timeout_s))
+    except Exception:
+        return False
+
+
+def check_brave_fingerprinting_note(browser_binary: str) -> str | None:
+    """Return a non-fatal advisory when Brave is used, noting Shields fingerprint randomization."""
+    if browser_binary and "brave" in Path(browser_binary).name.lower():
+        return (
+            "Brave detected: verify Shields per-session fingerprint randomization (manual test T9); "
+            "set Shields to Standard or Off for gemini.google.com if canvas hashes change across restarts"
+        )
+    return None
+
+
 def spawn_cdp_browser(
     profile_dir: Path,
     *,
@@ -232,7 +260,7 @@ def spawn_cdp_browser(
             "timed out waiting for Chromium CDP endpoint",
             "verify Playwright Chromium is installed (`playwright install chromium`)",
         )
-    meta = BrowserMetadata(pid=proc.pid, ws_url=ws_url, proxy_url=proxy_url, timezone=timezone)
+    meta = BrowserMetadata(pid=proc.pid, ws_url=ws_url, proxy_url=proxy_url, timezone=timezone, headed=headed)
     write_browser_metadata(profile_dir, meta)
     return meta
 
@@ -249,9 +277,16 @@ def ensure_cdp_browser(
     drain_timeout_s: float = 10.0,
     password_store: str = "basic",
 ) -> BrowserMetadata:
+    redacted_proxy = redact_proxy_url(proxy_url)
     with browser_lock(profile_dir):
         meta = read_browser_metadata(profile_dir)
-        if meta is not None and meta.proxy_url == proxy_url and meta.timezone == timezone:
+        if (
+            meta is not None
+            and meta.proxy_url == redacted_proxy
+            and meta.timezone == timezone
+            and meta.headed == headed
+            and is_cdp_endpoint_alive(meta.ws_url)
+        ):
             return meta
         if meta is not None:
             _wait_for_other_slots_to_drain(

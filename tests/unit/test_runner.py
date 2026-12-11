@@ -134,8 +134,28 @@ def test_execute_ask_streams_and_promotes_partial_error_to_exit_4(monkeypatch, t
             )
         assert exc_non_stream.value.exit_code == 1
         assert exc_non_stream.value.code == "RESPONSE_TIMEOUT"
-        assert fb_non_stream.shutdown_idle_calls == 1
+        assert fb_non_stream.shutdown_idle_calls == 0
+        assert fb_ok.calls[0]["headed"] is True
+        assert fb_ok.calls[0]["webrtc_js_patch"] is False
+        assert fb_ok.calls[0]["keep_alive"] is True
         assert active_slot_count(pdir, 3) == 0
+
+        # When keep_alive=False, shutdown_if_idle IS called and headed=False overrides headed_default
+        cfg.browser.keep_alive = False
+        cfg.browser.webrtc_js_patch = True
+        fb_nokeep = FakeBackend(chunks=["ok"])
+        execute_ask(
+            cfg,
+            prompt_arg="hello",
+            cwd=tmp_path,
+            headed=False,
+            backend=fb_nokeep,
+            geoip_transport=tz_t,
+        )
+        assert fb_nokeep.shutdown_idle_calls == 1
+        assert fb_nokeep.calls[0]["headed"] is False
+        assert fb_nokeep.calls[0]["webrtc_js_patch"] is True
+        assert fb_nokeep.calls[0]["keep_alive"] is False
     finally:
         stop.set()
         t.join(timeout=1.0)

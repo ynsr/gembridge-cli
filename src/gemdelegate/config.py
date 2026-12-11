@@ -27,6 +27,15 @@ DEFAULT_GEOIP_URLS = [
 ]
 
 
+def _validate_country_code(v: str | None) -> str | None:
+    if v is None:
+        return None
+    s = v.strip()
+    if len(s) != 2 or not s.isascii() or not s.isalpha():
+        raise ValueError("expected_country must be a 2-letter ISO country code")
+    return s.upper()
+
+
 class ProxyConfig(pydantic.BaseModel):
     model_config = {"extra": "forbid"}
     url: str = "socks5://localhost:20170"
@@ -34,7 +43,13 @@ class ProxyConfig(pydantic.BaseModel):
     timezone: str = "America/New_York"
     timezone_mode: TimezoneMode = "strict"
     tz_check_interval_s: int = 900
+    expected_country: str | None = None
     geoip_urls: list[str] = list(DEFAULT_GEOIP_URLS)
+
+    @pydantic.field_validator("expected_country")
+    @classmethod
+    def _valid_country(cls, v: str | None) -> str | None:
+        return _validate_country_code(v)
 
     @pydantic.field_validator("connect_timeout_s")
     @classmethod
@@ -49,6 +64,13 @@ class ProxyConfig(pydantic.BaseModel):
         if v < 0:
             raise ValueError("tz_check_interval_s must be >= 0")
         return v
+
+
+class BrowserConfig(pydantic.BaseModel):
+    model_config = {"extra": "forbid"}
+    headed_default: bool = True
+    keep_alive: bool = True
+    webrtc_js_patch: bool = False
 
 
 class LimitsConfig(pydantic.BaseModel):
@@ -78,12 +100,18 @@ class ProfileConfig(pydantic.BaseModel):
     default_model: str | None = None
     proxy: str | None = None
     timezone: str | None = None
+    expected_country: str | None = None
     max_concurrency: int = 1
     enabled: bool = True
     user_data_dir: str = ""
     browser_binary: str = ""
     password_store: PasswordStore = "auto"
     extra_args: list[str] = []
+
+    @pydantic.field_validator("expected_country")
+    @classmethod
+    def _valid_country(cls, v: str | None) -> str | None:
+        return _validate_country_code(v)
 
     @pydantic.field_validator("max_concurrency")
     @classmethod
@@ -99,6 +127,7 @@ class Config(pydantic.BaseModel):
     forbidden_emails_sha256: list[str] = []
     rotation_warn_window_s: int = 900
     proxy: ProxyConfig = ProxyConfig()
+    browser: BrowserConfig = BrowserConfig()
     limits: LimitsConfig = LimitsConfig()
     selectors: SelectorsConfig = SelectorsConfig()
     profiles: dict[str, ProfileConfig] = {}
