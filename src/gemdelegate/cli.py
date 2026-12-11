@@ -135,7 +135,10 @@ def ask_cmd(
         str | None,
         typer.Option("--profile", "-p", help="Profile name", autocompletion=complete_profiles),
     ] = None,
-    model: Annotated[str | None, typer.Option("--model", "-m", help="Gemini model name")] = None,
+    model: Annotated[
+        str | None,
+        typer.Option("--model", "-m", "--web-model", help="Gemini model name or comma/pipe-separated candidates"),
+    ] = None,
     chat_url: Annotated[str | None, typer.Option("--chat-url", help="Existing Gemini chat URL")] = None,
     continue_session: Annotated[
         bool,

@@ -23,7 +23,12 @@ from .config import SelectorsConfig
 from .dom_extract import ensure_task_mode, read_new_response, snapshot_responses
 from .dom_inspect import IDENTITY_SELECTORS, dump_page_dom
 from .errors import GemdelegateError
-from .model_match import ReplyStability
+from .model_match import (
+    ReplyStability,
+    extract_picker_model_label,
+    match_model_candidate,
+    parse_model_candidates,
+)
 from .safety import read_identity_marker, verify_account_identity
 from .selectors import SelectorSet, build_selectors
 
@@ -294,49 +299,84 @@ class PlaywrightBackend(GeminiBackend):
         marker = read_identity_marker(profile_dir)
         return verify_account_identity(observed, marker, forbidden_emails_sha256)
 
+    async def _is_option_enabled(self, item: Any) -> bool:
+        if not hasattr(item, "get_attribute"):
+            return True
+        with contextlib.suppress(Exception):
+            aria_disabled = await item.get_attribute("aria-disabled")
+            if isinstance(aria_disabled, str) and aria_disabled.strip().lower() == "true":
+                return False
+        with contextlib.suppress(Exception):
+            disabled = await item.get_attribute("disabled")
+            if disabled is not None and str(disabled).strip().lower() != "false":
+                return False
+        return True
+
     async def _select_model(
         self, page: Any, model: str, *, verify_timeout_s: float = 2.0, verify_poll_s: float = 0.05
     ) -> None:
+        candidates = parse_model_candidates(model)
+        if not candidates:
+            return
         btn = await self._first_visible(page, self.selectors.model_picker_button, timeout_ms=5000)
         if btn is None:
             raise GemdelegateError(
-                "UI_SELECTOR_FAILED", "could not locate Gemini model picker", "check selectors config"
+                "GATE_MISMATCH", "could not locate Gemini model picker", "check selectors config"
             )
         await btn.click()
         await self._first_visible(page, self.selectors.model_option, timeout_ms=3000)
-        target = model.strip().lower()
-        visible_labels: list[str] = []
+        collected: list[tuple[Any, str, bool]] = []
+        available: list[tuple[str, bool]] = []
         for sel in self.selectors.model_option:
             items = page.locator(sel)
             for i in range(await items.count()):
                 item = items.nth(i)
-                text = (await item.inner_text()).strip()
-                if text:
-                    visible_labels.append(text.splitlines()[0].strip())
-                if target in text.lower():
-                    await item.click()
-                    deadline, label = time.monotonic() + max(verify_timeout_s, 0.0), ""
-                    while True:
-                        rem_ms = max(50, min(500, int((deadline - time.monotonic()) * 1000)))
-                        verified = await self._first_visible(
-                            page, self.selectors.model_picker_button, timeout_ms=rem_ms
-                        )
-                        with contextlib.suppress(Exception):
-                            label = (await verified.inner_text()).strip() if verified is not None else ""
-                        if target in label.lower():
-                            return
-                        if time.monotonic() >= deadline:
-                            break
-                        await asyncio.sleep(verify_poll_s)
-                    raise GemdelegateError(
-                        "MODEL_NOT_FOUND",
-                        f"model selection verification failed: expected {model!r}, picker shows {label!r}",
-                        "pass a valid --model or omit to use Gemini's default",
-                    )
+                inner_text = ""
+                with contextlib.suppress(Exception):
+                    inner_text = await item.inner_text()
+                aria_label = ""
+                if hasattr(item, "get_attribute"):
+                    with contextlib.suppress(Exception):
+                        aria_label = await item.get_attribute("aria-label") or ""
+                label = extract_picker_model_label(inner_text, aria_label)
+                if not label:
+                    continue
+                enabled = await self._is_option_enabled(item)
+                collected.append((item, label, enabled))
+                available.append((label, enabled))
+        matched_idx = match_model_candidate(candidates, available)
+        if matched_idx is None:
+            raise GemdelegateError(
+                "GATE_MISMATCH",
+                f"no selectable model matched {candidates!r} (available: {available})",
+                "pass a valid --model/--web-model or omit to use Gemini's default",
+            )
+        chosen_item, _chosen_label, _ = collected[matched_idx]
+        await chosen_item.click()
+        deadline, label = time.monotonic() + max(verify_timeout_s, 0.0), ""
+        while True:
+            rem_ms = max(50, min(500, int((deadline - time.monotonic()) * 1000)))
+            verified = await self._first_visible(
+                page, self.selectors.model_picker_button, timeout_ms=rem_ms
+            )
+            inner_text = ""
+            aria_label = ""
+            if verified is not None:
+                with contextlib.suppress(Exception):
+                    inner_text = await verified.inner_text()
+                if hasattr(verified, "get_attribute"):
+                    with contextlib.suppress(Exception):
+                        aria_label = await verified.get_attribute("aria-label") or ""
+            label = extract_picker_model_label(inner_text, aria_label)
+            if label and match_model_candidate(candidates, [(label, True)]) is not None:
+                return
+            if time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(verify_poll_s)
         raise GemdelegateError(
-            "MODEL_NOT_FOUND",
-            f"model {model!r} not found (available: {visible_labels})",
-            "pass a valid --model or omit to use Gemini's default",
+            "GATE_MISMATCH",
+            f"model selection verification failed: expected {candidates!r}, picker shows {label!r}",
+            "pass a valid --model/--web-model or omit to use Gemini's default",
         )
 
     async def ask(

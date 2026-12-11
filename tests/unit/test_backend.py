@@ -957,7 +957,7 @@ def test_ensure_task_mode_switches_and_fails_closed():
                 object(), ("btn",), first_visible=_fv_stuck, required=True, verify_timeout_s=0.05, verify_poll_s=0.01
             )
         )
-    assert exc_info.value.code == "UI_SELECTOR_FAILED"
+    assert exc_info.value.code == "GATE_MISMATCH"
 
     # Missing toggle -> fail closed when required=True, False when required=False (chat_url continuation)
     async def _fv_none(page, sels, timeout_ms=3000):
@@ -965,7 +965,7 @@ def test_ensure_task_mode_switches_and_fails_closed():
 
     with pytest.raises(GemdelegateError) as exc_missing:
         asyncio.run(ensure_task_mode(object(), ("btn",), first_visible=_fv_none, required=True))
-    assert exc_missing.value.code == "UI_SELECTOR_FAILED"
+    assert exc_missing.value.code == "GATE_MISMATCH"
     assert asyncio.run(ensure_task_mode(object(), ("btn",), first_visible=_fv_none, required=False)) is False
 
     # Explicit aria-pressed="false" wins over CSS class="active"
@@ -1015,4 +1015,4 @@ def test_ensure_task_mode_switches_and_fails_closed():
 
     with pytest.raises(GemdelegateError) as exc_click:
         asyncio.run(ensure_task_mode(object(), ("btn",), first_visible=_fv_broken, required=True))
-    assert exc_click.value.code == "UI_SELECTOR_FAILED"
+    assert exc_click.value.code == "GATE_MISMATCH"

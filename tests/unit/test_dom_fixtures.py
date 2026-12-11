@@ -390,11 +390,11 @@ def test_select_model_verifies_picker_label_after_click():
     asyncio.run(be._select_model(delayed_page, "2.5 Pro", verify_timeout_s=0.5, verify_poll_s=0.005))
     assert delayed_state["reads"] == 4
 
-    # Case 3: picker label stays on old model -> raises MODEL_NOT_FOUND
+    # Case 3: picker label stays on old model -> raises GATE_MISMATCH
     bad_page = _FakePage({"picker_label": "Gemini Flash"}, apply_label="Gemini Flash")
     with pytest.raises(GemdelegateError) as exc_info:
         asyncio.run(be._select_model(bad_page, "2.5 Pro", verify_timeout_s=0.03, verify_poll_s=0.005))
-    assert exc_info.value.code == "MODEL_NOT_FOUND"
+    assert exc_info.value.code == "GATE_MISMATCH"
     assert "verification failed" in exc_info.value.message
 
 

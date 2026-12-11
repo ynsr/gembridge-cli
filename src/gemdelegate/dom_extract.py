@@ -334,7 +334,7 @@ async def ensure_task_mode(
     if btn is None:
         if required:
             raise GemdelegateError(
-                "UI_SELECTOR_FAILED",
+                "GATE_MISMATCH",
                 "could not locate Gemini Task mode toggle",
                 "verify Task mode is available on this account or override selectors.task_mode_button in config.toml",
             )
@@ -349,7 +349,7 @@ async def ensure_task_mode(
     except Exception as exc:
         if required:
             raise GemdelegateError(
-                "UI_SELECTOR_FAILED",
+                "GATE_MISMATCH",
                 f"failed to click Gemini Task mode toggle: {exc}",
                 "verify Task mode in the headed window or override selectors.task_mode_button in config.toml",
             ) from exc
@@ -367,7 +367,7 @@ async def ensure_task_mode(
         await asyncio.sleep(verify_poll_s)
     if required:
         raise GemdelegateError(
-            "UI_SELECTOR_FAILED",
+            "GATE_MISMATCH",
             "Gemini Task mode toggle did not activate after click",
             "verify Task mode in the headed window or override selectors.task_mode_button in config.toml",
         )
