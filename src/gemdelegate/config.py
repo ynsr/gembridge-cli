@@ -100,7 +100,7 @@ class LimitsConfig(pydantic.BaseModel):
     timeout_s: int = 300
     lock_wait_s: int = 180
     poll_interval_ms: int = 150
-    settle_ms: int = 600
+    settle_ms: int = 2500
     login_timeout_s: int = 600
 
 
@@ -114,6 +114,8 @@ class SelectorsConfig(pydantic.BaseModel):
     stop_button: list[str] = []
     sign_in_indicator: list[str] = []
     verification_indicator: list[str] = []
+    tool_activity_indicator: list[str] = []
+    approval_card: list[str] = []
 
 
 class ProfileConfig(pydantic.BaseModel):

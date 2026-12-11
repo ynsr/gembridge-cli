@@ -1,0 +1,518 @@
+"""Offline DOM fixture tests for HTML-to-Markdown, selectors, model verification, and polling."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import sys
+import types
+from dataclasses import dataclass, field
+from html.parser import HTMLParser
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import gemdelegate.backend as be_mod
+from gemdelegate.backend import PlaywrightBackend
+from gemdelegate.config import Config, SelectorsConfig
+from gemdelegate.dom_extract import html_to_markdown, response_fingerprint
+from gemdelegate.errors import GemdelegateError
+from gemdelegate.locking import BrowserMetadata
+from gemdelegate.selectors import build_selectors
+
+FIXTURES_DIR = Path(__file__).resolve().parents[1] / "fixtures"
+
+_VOID_TAGS = frozenset({"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source"})
+_ATTR_SEL_RE = re.compile(r'\[([A-Za-z0-9_-]+)(?:(\*?=)"([^"]*)")?\]')
+_HAS_TEXT_RE = re.compile(r':has-text\("([^"]*)"\)')
+
+
+@dataclass
+class _DomNode:
+    tag: str
+    attrs: dict[str, str] = field(default_factory=dict)
+    children: list[_DomNode | str] = field(default_factory=list)
+    parent: _DomNode | None = None
+    raw_inner_html: str = ""
+
+    def inner_text(self) -> str:
+        parts: list[str] = []
+        for child in self.children:
+            if isinstance(child, str):
+                parts.append(child)
+            else:
+                parts.append(child.inner_text())
+        return "".join(parts)
+
+    def to_html(self) -> str:
+        parts: list[str] = []
+        for child in self.children:
+            if isinstance(child, str):
+                parts.append(child)
+            else:
+                attr_s = "".join(f' {k}="{v}"' for k, v in child.attrs.items())
+                if child.tag in _VOID_TAGS:
+                    parts.append(f"<{child.tag}{attr_s}>")
+                else:
+                    parts.append(f"<{child.tag}{attr_s}>{child.to_html()}</{child.tag}>")
+        return "".join(parts)
+
+
+class _DomBuilder(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self.root = _DomNode(tag="#document")
+        self._stack: list[_DomNode] = [self.root]
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag = tag.lower()
+        node = _DomNode(
+            tag=tag,
+            attrs={k.lower(): (v or "") for k, v in attrs},
+            parent=self._stack[-1],
+        )
+        self._stack[-1].children.append(node)
+        if tag not in _VOID_TAGS:
+            self._stack.append(node)
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        for i in range(len(self._stack) - 1, 0, -1):
+            if self._stack[i].tag == tag:
+                del self._stack[i:]
+                break
+
+    def handle_data(self, data: str) -> None:
+        self._stack[-1].children.append(data)
+
+    def handle_entityref(self, name: str) -> None:
+        self._stack[-1].children.append(f"&{name};")
+
+    def handle_charref(self, name: str) -> None:
+        self._stack[-1].children.append(f"&#{name};")
+
+
+def _parse_dom(html: str) -> _DomNode:
+    builder = _DomBuilder()
+    builder.feed(html)
+    builder.close()
+    return builder.root
+
+
+def _iter_elements(node: _DomNode) -> list[_DomNode]:
+    out: list[_DomNode] = []
+    for child in node.children:
+        if isinstance(child, _DomNode):
+            out.append(child)
+            out.extend(_iter_elements(child))
+    return out
+
+
+def _matches_simple(node: _DomNode, part: str) -> bool:
+    has_text_m = _HAS_TEXT_RE.search(part)
+    if has_text_m:
+        if has_text_m.group(1) not in node.inner_text():
+            return False
+        part = _HAS_TEXT_RE.sub("", part)
+
+    attrs_checks = list(_ATTR_SEL_RE.finditer(part))
+    base = _ATTR_SEL_RE.sub("", part)
+
+    classes: list[str] = []
+    if "." in base:
+        tag_part, *classes = base.split(".")
+    else:
+        tag_part = base
+
+    if tag_part and node.tag != tag_part.lower():
+        return False
+
+    node_classes = set(node.attrs.get("class", "").split())
+    for cls in classes:
+        if cls and cls not in node_classes:
+            return False
+
+    for m in attrs_checks:
+        key, op, expected = m.group(1).lower(), m.group(2), m.group(3)
+        if key not in node.attrs:
+            return False
+        val = node.attrs[key]
+        if op == "=" and val != expected:
+            return False
+        if op == "*=" and expected not in val:
+            return False
+    return True
+
+
+def _query_selector_all(root: _DomNode, selector: str) -> list[_DomNode]:
+    selector = selector.strip()
+    if selector.startswith("text="):
+        needle = selector[5:]
+        return [n for n in _iter_elements(root) if needle in n.inner_text()]
+
+    parts = selector.split()
+    current = [root]
+    for part in parts:
+        matched: list[_DomNode] = []
+        for parent in current:
+            for desc in _iter_elements(parent):
+                if _matches_simple(desc, part) and desc not in matched:
+                    matched.append(desc)
+        current = matched
+    return current
+
+
+class _FixtureLocator:
+    def __init__(self, nodes: list[_DomNode]) -> None:
+        self._nodes = nodes
+
+    @property
+    def first(self) -> _FixtureLocator:
+        return _FixtureLocator(self._nodes[:1])
+
+    def nth(self, idx: int) -> _FixtureLocator:
+        return _FixtureLocator([self._nodes[idx]] if 0 <= idx < len(self._nodes) else [])
+
+    async def count(self) -> int:
+        return len(self._nodes)
+
+    async def is_visible(self) -> bool:
+        return bool(self._nodes)
+
+    async def wait_for(self, *, state: str = "visible", timeout: int = 1000) -> None:
+        if not self._nodes:
+            raise TimeoutError("not visible")
+
+    async def get_attribute(self, name: str) -> str | None:
+        if not self._nodes:
+            return None
+        return self._nodes[0].attrs.get(name.lower())
+
+    async def inner_text(self) -> str:
+        return self._nodes[0].inner_text() if self._nodes else ""
+
+    async def inner_html(self) -> str:
+        return self._nodes[0].to_html() if self._nodes else ""
+
+
+class FixturePage:
+    """Lightweight offline Playwright Page adapter backed by parsed HTML fixtures."""
+
+    def __init__(self, html: str, url: str = "https://gemini.google.com/app") -> None:
+        self.url = url
+        self.root = _parse_dom(html)
+
+    def locator(self, sel: str) -> _FixtureLocator:
+        return _FixtureLocator(_query_selector_all(self.root, sel))
+
+
+def _load_fixture(name: str) -> str:
+    return (FIXTURES_DIR / name).read_text(encoding="utf-8")
+
+
+def test_config_and_selectors_m4_defaults():
+    cfg = Config()
+    assert cfg.limits.settle_ms == 2500
+
+    sel = build_selectors(
+        SelectorsConfig(
+            tool_activity_indicator=["div.custom-tool"],
+            approval_card=["div.custom-card"],
+        )
+    )
+    assert sel.tool_activity_indicator[0] == "div.custom-tool"
+    assert '[data-test-id="tool-call-loading"]' in sel.tool_activity_indicator
+    assert sel.approval_card[0] == "div.custom-card"
+    assert '[data-test-id="mcp-approval-card"]' in sel.approval_card
+
+
+def test_html_to_markdown_on_logged_in_fixture():
+    page = FixturePage(_load_fixture("gemini_logged_in.html"))
+    resp_html = asyncio.run(page.locator("model-response message-content").first.inner_html())
+    md = html_to_markdown(resp_html)
+
+    assert "## Summary" in md
+    assert "**updated**" in md
+    assert "*stdlib*" in md
+    assert "`html.parser`" in md
+    assert "[API docs](https://example.com/docs)" in md
+    assert '```python\ndef greet(name: str) -> str:\n    return f"Hello, {name}!"\n```' in md
+    assert "- Preserves fenced blocks" in md
+    assert "- Strips copy buttons" in md
+    assert "1. Parse HTML" in md
+    assert "2. Emit Markdown" in md
+    assert "> Note: synthetic fixture data only." in md
+    # UI chrome stripped
+    assert "Copy code" not in md
+    assert "content_copy" not in md
+    assert "\n\n\n" not in md
+
+
+def test_html_to_markdown_edge_cases_and_fingerprint():
+    assert html_to_markdown("") == ""
+    assert html_to_markdown("   ") == ""
+    raw = (
+        "<p>Line 1<br>Line 2 with <code>a`b</code></p>"
+        "<script>alert(1)</script><style>body{}</style>"
+        "<pre><code>plain block</code></pre>"
+    )
+    md = html_to_markdown(raw)
+    assert "Line 1\nLine 2 with `` a`b ``" in md
+    assert "alert" not in md
+    assert "body{}" not in md
+    assert "```\nplain block\n```" in md
+
+    assert response_fingerprint("hello   world\n") == response_fingerprint("  hello world ")
+    assert response_fingerprint("turn 1") != response_fingerprint("turn 2")
+
+
+def test_fixture_page_state_and_account_extraction(capsys):
+    be = PlaywrightBackend()
+
+    # 1. Logged-in fixture passes cleanly and extracts fake email
+    logged_in = FixturePage(_load_fixture("gemini_logged_in.html"))
+    asyncio.run(be._check_page_state(logged_in))
+    assert asyncio.run(be._extract_account_emails(logged_in)) == ["side@example.com"]
+
+    # 2. Login redirect fixture raises LOGIN_REQUIRED
+    login_page = FixturePage(_load_fixture("gemini_login_redirect.html"))
+    with pytest.raises(GemdelegateError) as exc_login:
+        asyncio.run(be._check_page_state(login_page))
+    assert exc_login.value.code == "LOGIN_REQUIRED"
+
+    # 3. Verification fixture raises VERIFICATION_REQUIRED
+    verify_page = FixturePage(_load_fixture("gemini_verification.html"))
+    with pytest.raises(GemdelegateError) as exc_verify:
+        asyncio.run(be._check_page_state(verify_page))
+    assert exc_verify.value.code == "VERIFICATION_REQUIRED"
+
+    # 4. Non-English fixture warns on stderr and still extracts email
+    de_page = FixturePage(_load_fixture("gemini_non_english.html"))
+    asyncio.run(be._check_page_state(de_page))
+    captured = capsys.readouterr()
+    assert "non-English" in captured.err
+    assert "'de'" in captured.err
+    assert asyncio.run(be._extract_account_emails(de_page)) == ["side@example.com"]
+
+    # 5. Thinking + tool fixture triggers stop_button and tool_activity_indicator
+    tool_page = FixturePage(_load_fixture("gemini_thinking_and_tool.html"))
+    assert asyncio.run(be._any_visible_now(tool_page, be.selectors.stop_button)) is True
+    assert asyncio.run(be._any_visible_now(tool_page, be.selectors.tool_activity_indicator)) is True
+    assert asyncio.run(be._extract_account_emails(tool_page)) == ["side@example.com"]
+
+
+def test_select_model_verifies_picker_label_after_click():
+    be = PlaywrightBackend()
+
+    class _FakeBtn:
+        def __init__(self, state: dict[str, str]) -> None:
+            self._state = state
+
+        async def click(self) -> None:
+            return None
+
+        async def inner_text(self) -> str:
+            return self._state["picker_label"]
+
+    class _FakeOption:
+        def __init__(self, text: str, state: dict[str, str], apply_label: str) -> None:
+            self._text = text
+            self._state = state
+            self._apply_label = apply_label
+
+        async def inner_text(self) -> str:
+            return self._text
+
+        async def click(self) -> None:
+            self._state["picker_label"] = self._apply_label
+
+    class _FakeOptionList:
+        def __init__(self, items: list[_FakeOption]) -> None:
+            self._items = items
+
+        async def count(self) -> int:
+            return len(self._items)
+
+        def nth(self, idx: int) -> _FakeOption:
+            return self._items[idx]
+
+    class _FakePage:
+        def __init__(self, state: dict[str, str], apply_label: str) -> None:
+            self.state = state
+            self.btn = _FakeBtn(state)
+            self.opts = [_FakeOption("Gemini 2.5 Pro", state, apply_label)]
+
+        def locator(self, sel: str) -> _FakeOptionList:
+            if sel == be.selectors.model_option[0]:
+                return _FakeOptionList(self.opts)
+            return _FakeOptionList([])
+
+    # Case 1: picker label reflects selected model -> succeeds
+    ok_state = {"picker_label": "Gemini Flash"}
+    ok_page = _FakePage(ok_state, apply_label="Gemini 2.5 Pro")
+
+    async def _first_vis_ok(page: Any, selectors: tuple[str, ...], timeout_ms: int = 3000) -> Any:
+        if selectors == be.selectors.model_picker_button:
+            return page.btn
+        return page.opts[0]
+
+    be._first_visible = _first_vis_ok  # type: ignore[method-assign]
+    asyncio.run(be._select_model(ok_page, "2.5 Pro"))
+
+    # Case 2: picker label stays on old model -> raises MODEL_NOT_FOUND
+    bad_state = {"picker_label": "Gemini Flash"}
+    bad_page = _FakePage(bad_state, apply_label="Gemini Flash")
+    with pytest.raises(GemdelegateError) as exc_info:
+        asyncio.run(be._select_model(bad_page, "2.5 Pro"))
+    assert exc_info.value.code == "MODEL_NOT_FOUND"
+    assert "verification failed" in exc_info.value.message
+
+
+def test_ask_waits_for_tool_activity_markdown_and_chat_url_continuation(monkeypatch, tmp_path):
+    """Verify tool_activity_indicator delays settle, inner_html->Markdown works,
+    stale prior responses are ignored, and multi-concurrency disables tab reuse."""
+    page_closes: list[bool] = []
+    reuse_tab_args: list[bool] = []
+
+    class _HtmlRespLoc:
+        def __init__(self, htmls: list[str]) -> None:
+            self._htmls = htmls
+
+        async def count(self) -> int:
+            return len(self._htmls)
+
+        def nth(self, idx: int) -> _HtmlRespLoc:
+            return _HtmlRespLoc([self._htmls[idx]])
+
+        async def inner_html(self) -> str:
+            return self._htmls[0]
+
+        async def inner_text(self) -> str:
+            return self._htmls[0]
+
+    class _Composer:
+        def __init__(self, page: _FakePage) -> None:
+            self._page = page
+
+        async def click(self) -> None:
+            return None
+
+        async def fill(self, text: str) -> None:
+            # Delay appending the new response until tick 2 to verify stale turn 1 is ignored
+            self._page.prompt_sent = True
+
+        async def press(self, key: str) -> None:
+            return None
+
+    class _FakePage:
+        def __init__(self) -> None:
+            self.url = "https://gemini.google.com/app/chat-existing"
+            self.responses = ["<p>Stale previous turn</p>"]
+            self.prompt_sent = False
+            self.polls = 0
+            self.tool_active = True
+
+        async def goto(self, *a: object, **kw: object) -> None:
+            return None
+
+        def locator(self, sel: str) -> _HtmlRespLoc:
+            if sel == be.selectors.response_container[0]:
+                if self.prompt_sent:
+                    self.polls += 1
+                    if self.polls == 2 and len(self.responses) == 1:
+                        self.responses.append(
+                            "<p>Done with <code>tool</code>.</p>"
+                            '<button>Copy code</button><pre><code class="language-python">x = 1\n</code></pre>'
+                        )
+                    if self.polls >= 4:
+                        self.tool_active = False
+                return _HtmlRespLoc(self.responses)
+            return _HtmlRespLoc([])
+
+        async def close(self) -> None:
+            page_closes.append(True)
+
+    class _FakeBrowser:
+        async def close(self) -> None:
+            return None
+
+    class _FakeChromium:
+        executable_path = "/fake/chrome"
+
+        async def connect_over_cdp(self, ws_url: str) -> _FakeBrowser:
+            return _FakeBrowser()
+
+    class _FakePW:
+        chromium = _FakeChromium()
+
+        async def __aenter__(self) -> _FakePW:
+            return self
+
+        async def __aexit__(self, *a: object) -> None:
+            return None
+
+    fake_mod = types.ModuleType("playwright.async_api")
+    fake_mod.async_playwright = lambda: _FakePW()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "playwright.async_api", fake_mod)
+    monkeypatch.setattr(
+        be_mod,
+        "ensure_cdp_browser",
+        lambda pdir, **kw: BrowserMetadata(
+            pid=1, ws_url="ws://127.0.0.1:9222/1", proxy_url="socks5://127.0.0.1:1", timezone="UTC"
+        ),
+    )
+
+    be = PlaywrightBackend()
+    fake_page = _FakePage()
+
+    async def _fake_acquire(browser: Any, tz: str, *, webrtc_js_patch: bool = False, reuse_tab: bool = True) -> Any:
+        reuse_tab_args.append(reuse_tab)
+        return fake_page, not reuse_tab
+
+    async def _fake_noop(*a: object, **kw: object) -> str:
+        return "side@example.com"
+
+    async def _fake_first_visible(page: Any, selectors: tuple[str, ...], timeout_ms: int = 3000) -> Any:
+        if selectors == be.selectors.composer:
+            return _Composer(fake_page)
+        return None
+
+    async def _fake_any_visible(page: Any, selectors: tuple[str, ...]) -> bool:
+        if selectors == be.selectors.tool_activity_indicator:
+            return fake_page.tool_active
+        return False
+
+    monkeypatch.setattr(be, "_acquire_page", _fake_acquire)
+    monkeypatch.setattr(be, "_check_page_state", _fake_noop)
+    monkeypatch.setattr(be, "_verify_page_identity", _fake_noop)
+    monkeypatch.setattr(be, "_first_visible", _fake_first_visible)
+    monkeypatch.setattr(be, "_any_visible_now", _fake_any_visible)
+
+    res = asyncio.run(
+        be.ask(
+            prompt="follow up",
+            profile_dir=tmp_path,
+            proxy_url="socks5://127.0.0.1:1",
+            timezone="UTC",
+            model=None,
+            chat_url="https://gemini.google.com/app/chat-existing",
+            timeout_s=5.0,
+            poll_interval_ms=5,
+            settle_ms=0,
+            headed=True,
+            max_concurrency=2,
+            keep_alive=True,
+        )
+    )
+
+    # Tool indicator prevented settling until poll >= 4
+    assert fake_page.polls >= 4
+    # Stale turn was ignored and new turn HTML was converted to Markdown
+    assert "Stale previous turn" not in res.response
+    assert "Done with `tool`." in res.response
+    assert "```python\nx = 1\n```" in res.response
+    assert "Copy code" not in res.response
+    # max_concurrency=2 with keep_alive=True disabled tab reuse and closed page in finally
+    assert reuse_tab_args == [False]
+    assert page_closes == [True]

@@ -17,6 +17,8 @@ class SelectorSet:
     stop_button: tuple[str, ...]
     sign_in_indicator: tuple[str, ...]
     verification_indicator: tuple[str, ...]
+    tool_activity_indicator: tuple[str, ...]
+    approval_card: tuple[str, ...]
 
 
 _DEFAULTS = SelectorSet(
@@ -61,6 +63,17 @@ _DEFAULTS = SelectorSet(
         "text=Verify it's you",
         "text=unusual traffic",
     ),
+    tool_activity_indicator=(
+        '[data-test-id="tool-call-loading"]',
+        '[aria-busy="true"]',
+        "mcp-tool-call-status",
+        "text=Calling tool",
+    ),
+    approval_card=(
+        '[data-test-id="mcp-approval-card"]',
+        '[role="dialog"]:has-text("Allow")',
+        ".mcp-confirmation-card",
+    ),
 )
 
 
@@ -76,4 +89,6 @@ def build_selectors(overrides: SelectorsConfig | None = None) -> SelectorSet:
         stop_button=(*overrides.stop_button, *_DEFAULTS.stop_button),
         sign_in_indicator=(*overrides.sign_in_indicator, *_DEFAULTS.sign_in_indicator),
         verification_indicator=(*overrides.verification_indicator, *_DEFAULTS.verification_indicator),
+        tool_activity_indicator=(*overrides.tool_activity_indicator, *_DEFAULTS.tool_activity_indicator),
+        approval_card=(*overrides.approval_card, *_DEFAULTS.approval_card),
     )

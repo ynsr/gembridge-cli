@@ -24,6 +24,7 @@ from .browser_cdp import (
 )
 from .browser_cdp import patch_webrtc_preferences as patch_webrtc_preferences
 from .config import SelectorsConfig
+from .dom_extract import read_new_response, snapshot_responses
 from .errors import GemdelegateError
 from .safety import read_identity_marker, verify_account_identity
 from .selectors import SelectorSet, build_selectors
@@ -329,6 +330,16 @@ class PlaywrightBackend(GeminiBackend):
                     visible_labels.append(text.splitlines()[0].strip())
                 if target in text.lower():
                     await item.click()
+                    verified_btn = await self._first_visible(
+                        page, self.selectors.model_picker_button, timeout_ms=3000
+                    )
+                    label = (await verified_btn.inner_text()).strip() if verified_btn is not None else ""
+                    if target not in label.lower():
+                        raise GemdelegateError(
+                            "MODEL_NOT_FOUND",
+                            f"model selection verification failed: expected {model!r}, picker shows {label!r}",
+                            "pass a valid --model or omit to use Gemini's default",
+                        )
                     return
         raise GemdelegateError(
             "MODEL_NOT_FOUND",
@@ -357,9 +368,10 @@ class PlaywrightBackend(GeminiBackend):
             )
             browser = await p.chromium.connect_over_cdp(meta.ws_url)
             resp_handler: Callable[[Any], None] | None = None
+            reuse_tab = keep_alive and max_concurrency <= 1
             try:
                 page, _ = await self._acquire_page(
-                    browser, timezone, webrtc_js_patch=webrtc_js_patch, reuse_tab=keep_alive
+                    browser, timezone, webrtc_js_patch=webrtc_js_patch, reuse_tab=reuse_tab
                 )
                 if hasattr(page, "on"):
                     def _on_response(resp: Any) -> None:
@@ -384,9 +396,7 @@ class PlaywrightBackend(GeminiBackend):
                 if model is not None:
                     await self._select_model(page, model)
 
-                before_count = 0
-                for sel in self.selectors.response_container:
-                    before_count = max(before_count, await page.locator(sel).count())
+                before_count, _before_last_fp = await snapshot_responses(page, self.selectors.response_container)
 
                 await composer.click()
                 await composer.fill(prompt)
@@ -403,14 +413,11 @@ class PlaywrightBackend(GeminiBackend):
 
                 while time.monotonic() < deadline:
                     await self._check_page_state(page, http_statuses)
+                    latest = await read_new_response(page, self.selectors.response_container, before_count)
                     current_text = ""
-                    for sel in self.selectors.response_container:
-                        loc = page.locator(sel)
-                        cnt = await loc.count()
-                        if cnt > before_count:
-                            current_text = await loc.nth(cnt - 1).inner_text()
-                            saw_response = True
-                            break
+                    if latest is not None:
+                        current_text = latest
+                        saw_response = True
                     if len(current_text) > len(emitted):
                         delta = current_text[len(emitted) :]
                         emitted = current_text
@@ -419,7 +426,11 @@ class PlaywrightBackend(GeminiBackend):
                             on_delta(delta)
 
                     generating = await self._any_visible_now(page, self.selectors.stop_button)
-                    if saw_response and not generating and (time.monotonic() - last_change) * 1000 >= settle_ms:
+                    tool_active = await self._any_visible_now(page, self.selectors.tool_activity_indicator)
+                    card_visible = await self._any_visible_now(page, self.selectors.approval_card)
+                    if generating or tool_active or card_visible:
+                        last_change = time.monotonic()
+                    elif saw_response and (time.monotonic() - last_change) * 1000 >= settle_ms:
                         return AskResponse(response=emitted.strip(), model=model, chat_url=page.url)
                     await asyncio.sleep(poll_interval_ms / 1000.0)
 
@@ -430,7 +441,7 @@ class PlaywrightBackend(GeminiBackend):
                 if page is not None and resp_handler is not None and hasattr(page, "remove_listener"):
                     with contextlib.suppress(Exception):
                         page.remove_listener("response", resp_handler)
-                if page is not None and not keep_alive:
+                if page is not None and not reuse_tab:
                     with contextlib.suppress(Exception):
                         await page.close()
                 with contextlib.suppress(Exception):
@@ -453,16 +464,17 @@ class PlaywrightBackend(GeminiBackend):
                 max_concurrency=max_concurrency, password_store=password_store,
             )
             browser = await p.chromium.connect_over_cdp(meta.ws_url)
+            reuse_tab = keep_alive and max_concurrency <= 1
             try:
                 page, _ = await self._acquire_page(
-                    browser, timezone, webrtc_js_patch=webrtc_js_patch, reuse_tab=keep_alive
+                    browser, timezone, webrtc_js_patch=webrtc_js_patch, reuse_tab=reuse_tab
                 )
                 await page.goto(GEMINI_APP_URL, wait_until="domcontentloaded", timeout=30000)
                 if await self._first_visible(page, self.selectors.sign_in_indicator, timeout_ms=1500) is not None:
                     return False
                 return await self._first_visible(page, self.selectors.composer, timeout_ms=5000) is not None
             finally:
-                if page is not None and not keep_alive:
+                if page is not None and not reuse_tab:
                     with contextlib.suppress(Exception):
                         await page.close()
                 with contextlib.suppress(Exception):
