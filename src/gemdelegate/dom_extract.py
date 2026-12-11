@@ -285,3 +285,90 @@ async def read_new_response(page: Any, response_selectors: tuple[str, ...], befo
         if cnt > before_count:
             return await extract_response_markdown(loc.nth(cnt - 1))
     return None
+
+
+async def _get_attr_fast(el: Any, attr: str, timeout_ms: int = 250) -> str | None:
+    try:
+        val = await el.get_attribute(attr, timeout=timeout_ms)
+    except TypeError:
+        val = await el.get_attribute(attr)
+    except Exception:
+        return None
+    return val if isinstance(val, str) else None
+
+
+async def is_mode_toggle_active(el: Any) -> bool:
+    """Return True if a Gemini mode toggle button reports an active/selected ARIA or CSS state."""
+    for attr in ("aria-pressed", "aria-selected", "aria-checked", "data-selected"):
+        val = await _get_attr_fast(el, attr)
+        if val is not None:
+            norm = val.strip().lower()
+            if norm == "true":
+                return True
+            if norm == "false":
+                return False
+    cls = await _get_attr_fast(el, "class")
+    if cls is not None:
+        tokens = {t.strip().lower() for t in cls.split() if t.strip()}
+        if tokens & {"selected", "active", "is-active", "is-selected", "mdc-tab--active"}:
+            return True
+    return False
+
+
+async def ensure_task_mode(
+    page: Any,
+    selectors: tuple[str, ...],
+    *,
+    first_visible: Any,
+    required: bool = True,
+    verify_timeout_s: float = 2.0,
+    verify_poll_s: float = 0.1,
+) -> bool:
+    """Ensure Gemini Web is in Task mode (not Chat mode) before sending a prompt; fail closed when required."""
+    import asyncio
+    import time
+
+    from .errors import GemdelegateError
+
+    btn = await first_visible(page, selectors, timeout_ms=3000 if required else 1000)
+    if btn is None:
+        if required:
+            raise GemdelegateError(
+                "UI_SELECTOR_FAILED",
+                "could not locate Gemini Task mode toggle",
+                "verify Task mode is available on this account or override selectors.task_mode_button in config.toml",
+            )
+        return False
+    if await is_mode_toggle_active(btn):
+        return True
+    try:
+        try:
+            await btn.click(timeout=2000)
+        except TypeError:
+            await btn.click()
+    except Exception as exc:
+        if required:
+            raise GemdelegateError(
+                "UI_SELECTOR_FAILED",
+                f"failed to click Gemini Task mode toggle: {exc}",
+                "verify Task mode in the headed window or override selectors.task_mode_button in config.toml",
+            ) from exc
+        return False
+    refresh_ms = max(400, len(selectors) * 80)
+    deadline = time.monotonic() + max(verify_timeout_s, 0.0)
+    while True:
+        if await is_mode_toggle_active(btn):
+            return True
+        refreshed = await first_visible(page, selectors, timeout_ms=refresh_ms)
+        if refreshed is not None and await is_mode_toggle_active(refreshed):
+            return True
+        if time.monotonic() >= deadline:
+            break
+        await asyncio.sleep(verify_poll_s)
+    if required:
+        raise GemdelegateError(
+            "UI_SELECTOR_FAILED",
+            "Gemini Task mode toggle did not activate after click",
+            "verify Task mode in the headed window or override selectors.task_mode_button in config.toml",
+        )
+    return False

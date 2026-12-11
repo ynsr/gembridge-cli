@@ -175,6 +175,7 @@ class SelectorsConfig(pydantic.BaseModel):
     verification_indicator: list[str] = []
     tool_activity_indicator: list[str] = []
     approval_card: list[str] = []
+    task_mode_button: list[str] = []
 
 
 class ProfileConfig(pydantic.BaseModel):

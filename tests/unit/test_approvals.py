@@ -632,9 +632,18 @@ def test_backend_ask_handles_approval_card_mid_poll(tmp_path, monkeypatch):
     async def _fake_noop(*a: object, **kw: object) -> str:
         return "side@example.com"
 
+    class _TaskToggle:
+        async def get_attribute(self, name: str) -> str | None:
+            return "true" if name == "aria-pressed" else None
+
+        async def click(self) -> None:
+            return None
+
     async def _fake_first_visible(page: Any, selectors: tuple[str, ...], timeout_ms: int = 3000) -> Any:
         if selectors == be.selectors.composer:
             return _Composer()
+        if selectors == be.selectors.task_mode_button:
+            return _TaskToggle()
         return None
 
     async def _fake_any_visible(page: Any, selectors: tuple[str, ...]) -> bool:

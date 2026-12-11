@@ -668,9 +668,18 @@ def test_ask_keeps_reused_tab_open_when_keep_alive(monkeypatch, tmp_path):
     async def _fake_noop(*a: object, **kw: object) -> str:
         return "side@example.com"
 
+    class _FakeTaskBtn:
+        async def get_attribute(self, name: str) -> str | None:
+            return "true" if name == "aria-pressed" else None
+
+        async def click(self) -> None:
+            return None
+
     async def _fake_first_visible(page, selectors, timeout_ms=3000):
         if selectors == be.selectors.composer:
             return _FakeComposer(shared_page.responses)
+        if selectors == be.selectors.task_mode_button:
+            return _FakeTaskBtn()
         return None
 
     async def _fake_any_visible(page, selectors):
@@ -723,3 +732,285 @@ def test_ask_keeps_reused_tab_open_when_keep_alive(monkeypatch, tmp_path):
     assert res2.response == "Gemini reply"
     assert len(page_closes) == 1
     assert len(browser_closes) == 2
+
+
+def test_close_profile_browser_stops_orphan_singleton_lock(tmp_path, monkeypatch):
+    import socket
+
+    from gemdelegate import browser_cdp
+
+    host = socket.gethostname()
+    (tmp_path / "SingletonLock").symlink_to(f"{host}-42424")
+    devtools = tmp_path / "DevToolsActivePort"
+    devtools.write_text("9222\n/devtools/browser/abc\n", encoding="utf-8")
+
+    stopped: list[int] = []
+    monkeypatch.setattr(browser_cdp, "is_pid_alive", lambda pid: pid == 42424)
+    monkeypatch.setattr(browser_cdp, "_pid_owns_profile_dir", lambda pid, pdir: pid == 42424 and pdir == tmp_path)
+    monkeypatch.setattr(browser_cdp, "stop_browser_process", lambda pid, **kw: stopped.append(pid))
+
+    assert browser_cdp.singleton_lock_pid(tmp_path) == 42424
+    browser_cdp.close_profile_browser(tmp_path)
+    assert stopped == [42424]
+    assert not devtools.exists()
+
+
+def test_singleton_lock_pid_ignores_foreign_host_self_and_unrelated_process(tmp_path, monkeypatch):
+    import os
+    import socket
+
+    from gemdelegate import browser_cdp
+
+    lock = tmp_path / "SingletonLock"
+    host = socket.gethostname()
+
+    # Foreign hostname -> ignored
+    lock.symlink_to("other-host-42424")
+    monkeypatch.setattr(browser_cdp, "is_pid_alive", lambda pid: True)
+    monkeypatch.setattr(browser_cdp, "_pid_owns_profile_dir", lambda pid, pdir: True)
+    assert browser_cdp.singleton_lock_pid(tmp_path) is None
+
+    # Own PID -> ignored
+    lock.unlink()
+    lock.symlink_to(f"{host}-{os.getpid()}")
+    assert browser_cdp.singleton_lock_pid(tmp_path) is None
+
+    # Recycled PID owned by an unrelated process -> ignored
+    lock.unlink()
+    lock.symlink_to(f"{host}-42425")
+    monkeypatch.setattr(browser_cdp, "_pid_owns_profile_dir", lambda pid, pdir: False)
+    assert browser_cdp.singleton_lock_pid(tmp_path) is None
+
+
+def test_launch_standalone_login_cleans_devtools_and_fails_on_stuck_singleton(tmp_path, monkeypatch):
+    import socket
+
+    from gemdelegate import browser_cdp
+
+    host = socket.gethostname()
+    (tmp_path / "SingletonLock").symlink_to(f"{host}-55555")
+    devtools = tmp_path / "DevToolsActivePort"
+    devtools.write_text("9222\n/devtools/browser/abc\n", encoding="utf-8")
+
+    # Case 1: orphan PID refuses to die -> fail closed
+    monkeypatch.setattr(browser_cdp, "is_pid_alive", lambda pid: pid == 55555)
+    monkeypatch.setattr(browser_cdp, "_pid_owns_profile_dir", lambda pid, pdir: pid == 55555)
+    monkeypatch.setattr(browser_cdp, "stop_browser_process", lambda pid, **kw: None)
+    with pytest.raises(GemdelegateError) as exc_info:
+        browser_cdp.launch_standalone_login(
+            tmp_path,
+            url="https://gemini.google.com/app",
+            proxy_url="socks5://127.0.0.1:20170",
+            timezone="UTC",
+            timeout_s=5.0,
+            browser_binary="/usr/bin/google-chrome",
+        )
+    assert exc_info.value.code == "BROWSER_LAUNCH_FAILED"
+    assert "SingletonLock" in exc_info.value.message
+
+    # Case 2: orphan PID stops cleanly -> DevToolsActivePort unlinked before Popen
+    alive = {"flag": True}
+    monkeypatch.setattr(browser_cdp, "is_pid_alive", lambda pid: pid == 55555 and alive["flag"])
+    monkeypatch.setattr(browser_cdp, "stop_browser_process", lambda pid, **kw: alive.__setitem__("flag", False))
+
+    class _DoneProc:
+        pid = 99999
+
+        def wait(self, timeout=None) -> int:
+            return 0
+
+    def _fake_popen(cmd, **kw):
+        assert not devtools.exists()
+        assert not any("--remote-debugging-port" in a for a in cmd)
+        return _DoneProc()
+
+    monkeypatch.setattr(browser_cdp.subprocess, "Popen", _fake_popen)
+    browser_cdp.launch_standalone_login(
+        tmp_path,
+        url="https://gemini.google.com/app",
+        proxy_url="socks5://127.0.0.1:20170",
+        timezone="UTC",
+        timeout_s=5.0,
+        browser_binary="/usr/bin/google-chrome",
+    )
+
+
+def test_probe_auth_closes_browser_when_unauthenticated(tmp_path, monkeypatch):
+    import sys
+    import types
+
+    from gemdelegate import backend as be_mod
+    from gemdelegate.locking import BrowserMetadata
+
+    class _FakePage:
+        async def goto(self, *a: object, **kw: object) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    class _FakeBrowser:
+        async def close(self) -> None:
+            return None
+
+    class _FakeChromium:
+        executable_path = "/usr/bin/google-chrome"
+
+        async def connect_over_cdp(self, ws_url: str) -> _FakeBrowser:
+            return _FakeBrowser()
+
+    class _FakePW:
+        chromium = _FakeChromium()
+
+        async def __aenter__(self) -> _FakePW:
+            return self
+
+        async def __aexit__(self, *a: object) -> None:
+            return None
+
+    fake_mod = types.ModuleType("playwright.async_api")
+    fake_mod.async_playwright = lambda: _FakePW()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "playwright.async_api", fake_mod)
+    monkeypatch.setattr(
+        be_mod,
+        "ensure_cdp_browser",
+        lambda pdir, **kw: BrowserMetadata(
+            pid=1, ws_url="ws://127.0.0.1:9222/1", proxy_url="socks5://127.0.0.1:1", timezone="UTC"
+        ),
+    )
+
+    be = be_mod.PlaywrightBackend()
+    shutdown_calls: list[object] = []
+    monkeypatch.setattr(be, "shutdown_if_idle", lambda pdir, mc: shutdown_calls.append(pdir))
+
+    async def _fake_acquire(browser, tz, *, webrtc_js_patch=False, reuse_tab=True):
+        return _FakePage(), False
+
+    async def _sign_in_visible(page, selectors, timeout_ms=3000):
+        return object() if selectors == be.selectors.sign_in_indicator else None
+
+    monkeypatch.setattr(be, "_acquire_page", _fake_acquire)
+    monkeypatch.setattr(be, "_first_visible", _sign_in_visible)
+
+    ok = asyncio.run(
+        be.probe_auth(
+            profile_dir=tmp_path,
+            proxy_url="socks5://127.0.0.1:1",
+            timezone="UTC",
+            max_concurrency=1,
+            headed=True,
+            keep_alive=True,
+        )
+    )
+    assert ok is False
+    assert shutdown_calls == [tmp_path]
+
+
+def test_ensure_task_mode_switches_and_fails_closed():
+    from gemdelegate.dom_extract import ensure_task_mode
+
+    class _Toggle:
+        def __init__(self, active: bool, activates_on_click: bool = True) -> None:
+            self.active = active
+            self.activates_on_click = activates_on_click
+            self.clicks = 0
+
+        async def get_attribute(self, name: str) -> str | None:
+            if name == "aria-pressed":
+                return "true" if self.active else "false"
+            return None
+
+        async def click(self) -> None:
+            self.clicks += 1
+            if self.activates_on_click:
+                self.active = True
+
+    # Already active -> no click
+    t_active = _Toggle(active=True)
+
+    async def _fv_active(page, sels, timeout_ms=3000):
+        return t_active
+
+    assert asyncio.run(ensure_task_mode(object(), ("btn",), first_visible=_fv_active, required=True)) is True
+    assert t_active.clicks == 0
+
+    # Inactive -> clicks and confirms active
+    t_off = _Toggle(active=False, activates_on_click=True)
+
+    async def _fv_off(page, sels, timeout_ms=3000):
+        return t_off
+
+    assert asyncio.run(ensure_task_mode(object(), ("btn",), first_visible=_fv_off, required=True)) is True
+    assert t_off.clicks == 1
+
+    # Click does not activate -> fail closed when required=True
+    t_stuck = _Toggle(active=False, activates_on_click=False)
+
+    async def _fv_stuck(page, sels, timeout_ms=3000):
+        return t_stuck
+
+    with pytest.raises(GemdelegateError) as exc_info:
+        asyncio.run(
+            ensure_task_mode(
+                object(), ("btn",), first_visible=_fv_stuck, required=True, verify_timeout_s=0.05, verify_poll_s=0.01
+            )
+        )
+    assert exc_info.value.code == "UI_SELECTOR_FAILED"
+
+    # Missing toggle -> fail closed when required=True, False when required=False (chat_url continuation)
+    async def _fv_none(page, sels, timeout_ms=3000):
+        return None
+
+    with pytest.raises(GemdelegateError) as exc_missing:
+        asyncio.run(ensure_task_mode(object(), ("btn",), first_visible=_fv_none, required=True))
+    assert exc_missing.value.code == "UI_SELECTOR_FAILED"
+    assert asyncio.run(ensure_task_mode(object(), ("btn",), first_visible=_fv_none, required=False)) is False
+
+    # Explicit aria-pressed="false" wins over CSS class="active"
+    from gemdelegate.dom_extract import is_mode_toggle_active
+
+    class _AriaFalseCssActive:
+        async def get_attribute(self, name: str, timeout: int = 250) -> str | None:
+            if name == "aria-pressed":
+                return "false"
+            if name == "class":
+                return "btn active selected"
+            return None
+
+    assert asyncio.run(is_mode_toggle_active(_AriaFalseCssActive())) is False
+
+    # DOM replacement after click (old node detaches, refreshed node is active)
+    class _DetachedAfterClick:
+        def __init__(self) -> None:
+            self.clicked = False
+
+        async def get_attribute(self, name: str, timeout: int = 250) -> str | None:
+            if self.clicked:
+                raise RuntimeError("detached")
+            return "false" if name == "aria-pressed" else None
+
+        async def click(self, timeout: int = 2000) -> None:
+            self.clicked = True
+
+    old_node = _DetachedAfterClick()
+    new_node = _Toggle(active=True)
+
+    async def _fv_replaced(page, sels, timeout_ms=3000):
+        return new_node if old_node.clicked else old_node
+
+    assert asyncio.run(ensure_task_mode(object(), ("btn",), first_visible=_fv_replaced, required=True)) is True
+
+    # Click raises -> converted to GemdelegateError("UI_SELECTOR_FAILED")
+    class _BrokenClick:
+        async def get_attribute(self, name: str, timeout: int = 250) -> str | None:
+            return "false" if name == "aria-pressed" else None
+
+        async def click(self, timeout: int = 2000) -> None:
+            raise RuntimeError("element detached")
+
+    async def _fv_broken(page, sels, timeout_ms=3000):
+        return _BrokenClick()
+
+    with pytest.raises(GemdelegateError) as exc_click:
+        asyncio.run(ensure_task_mode(object(), ("btn",), first_visible=_fv_broken, required=True))
+    assert exc_click.value.code == "UI_SELECTOR_FAILED"

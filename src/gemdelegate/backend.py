@@ -20,7 +20,7 @@ from .browser_cdp import close_profile_browser as _close_profile_browser
 from .browser_cdp import ensure_cdp_browser, launch_standalone_login, resolve_browser_binary, shutdown_idle_browser
 from .browser_cdp import patch_webrtc_preferences as patch_webrtc_preferences
 from .config import SelectorsConfig
-from .dom_extract import read_new_response, snapshot_responses
+from .dom_extract import ensure_task_mode, read_new_response, snapshot_responses
 from .errors import GemdelegateError
 from .safety import read_identity_marker, verify_account_identity
 from .selectors import SelectorSet, build_selectors
@@ -382,6 +382,10 @@ class PlaywrightBackend(GeminiBackend):
                         "UI_SELECTOR_FAILED", "prompt composer not found", "verify session with `gmd status`"
                     )
 
+                await ensure_task_mode(
+                    page, self.selectors.task_mode_button, first_visible=self._first_visible, required=chat_url is None
+                )
+                composer = await self._first_visible(page, self.selectors.composer, timeout_ms=5000) or composer
                 if model is not None:
                     await self._select_model(page, model)
 
@@ -464,6 +468,7 @@ class PlaywrightBackend(GeminiBackend):
             )
             browser = await p.chromium.connect_over_cdp(meta.ws_url)
             reuse_tab = keep_alive and max_concurrency <= 1
+            authenticated = False
             try:
                 page, _ = await self._acquire_page(
                     browser, timezone, webrtc_js_patch=webrtc_js_patch, reuse_tab=reuse_tab
@@ -471,29 +476,27 @@ class PlaywrightBackend(GeminiBackend):
                 await page.goto(GEMINI_APP_URL, wait_until="domcontentloaded", timeout=30000)
                 if await self._first_visible(page, self.selectors.sign_in_indicator, timeout_ms=1500) is not None:
                     return False
-                return await self._first_visible(page, self.selectors.composer, timeout_ms=5000) is not None
+                authenticated = await self._first_visible(page, self.selectors.composer, timeout_ms=5000) is not None
+                return authenticated
             finally:
                 if page is not None and not reuse_tab:
                     with contextlib.suppress(Exception):
                         await page.close()
                 with contextlib.suppress(Exception):
                     await browser.close()
-                if not keep_alive:
+                if not keep_alive or not authenticated:
                     self.shutdown_if_idle(profile_dir, max_concurrency)
 
     async def headed_login(
         self, *, profile_dir: Path, proxy_url: str, timezone: str, timeout_s: float,
-        browser_binary: str = "", extra_args: list[str] | None = None,
-        password_store: str = "basic",
+        browser_binary: str = "", extra_args: list[str] | None = None, password_store: str = "basic",
     ) -> None:
         exe = resolve_browser_binary(browser_binary, "")
         if not exe:
             from playwright.async_api import async_playwright
-
             async with async_playwright() as p:
                 exe = resolve_browser_binary(browser_binary, p.chromium.executable_path)
         await asyncio.to_thread(
-            launch_standalone_login, profile_dir, url=GEMINI_APP_URL, proxy_url=proxy_url,
-            timezone=timezone, timeout_s=timeout_s, browser_binary=exe,
-            extra_args=extra_args, password_store=password_store,
+            launch_standalone_login, profile_dir, url=GEMINI_APP_URL, proxy_url=proxy_url, timezone=timezone,
+            timeout_s=timeout_s, browser_binary=exe, extra_args=extra_args, password_store=password_store,
         )

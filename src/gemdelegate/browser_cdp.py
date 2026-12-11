@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import tempfile
 import time
@@ -308,6 +309,37 @@ def ensure_cdp_browser(
         )
 
 
+def _pid_owns_profile_dir(pid: int, profile_dir: Path) -> bool:
+    """Return True if Linux /proc/<pid>/cmdline confirms the process is using profile_dir."""
+    cmdline_path = Path(f"/proc/{pid}/cmdline")
+    try:
+        raw = cmdline_path.read_bytes()
+    except OSError:
+        return False
+    args = raw.decode("utf-8", errors="replace").split("\x00")
+    targets = {str(profile_dir), str(profile_dir.resolve())}
+    return any(any(t in arg for t in targets) for arg in args)
+
+
+def singleton_lock_pid(profile_dir: Path) -> int | None:
+    """Return the live browser PID holding Chromium's SingletonLock for profile_dir, or None."""
+    lock_path = profile_dir / "SingletonLock"
+    try:
+        target = os.readlink(lock_path)
+    except OSError:
+        return None
+    parts = target.rsplit("-", 1)
+    if len(parts) != 2 or not parts[1].isdigit():
+        return None
+    host, pid_str = parts
+    if host != socket.gethostname():
+        return None
+    pid = int(pid_str)
+    if pid <= 0 or pid == os.getpid() or not is_pid_alive(pid):
+        return None
+    return pid if _pid_owns_profile_dir(pid, profile_dir) else None
+
+
 def launch_standalone_login(
     profile_dir: Path,
     *,
@@ -327,6 +359,19 @@ def launch_standalone_login(
             "Chromium executable path is empty",
             "install google-chrome or brave-browser, or set browser_binary / GEMDELEGATE_BROWSER_BINARY",
         )
+    with browser_lock(profile_dir):
+        live_pid = singleton_lock_pid(profile_dir)
+        if live_pid is not None:
+            stop_browser_process(live_pid)
+            remaining_pid = singleton_lock_pid(profile_dir)
+            if remaining_pid is not None:
+                raise GemdelegateError(
+                    "BROWSER_LAUNCH_FAILED",
+                    f"existing browser process (pid={remaining_pid}) still holds SingletonLock for {profile_dir}",
+                    "close all Chrome/Brave windows for this profile or run `gmd browser stop`",
+                )
+        with contextlib.suppress(OSError):
+            (profile_dir / "DevToolsActivePort").unlink()
     args = build_chromium_args(proxy_url, extra_args, remote_debugging_port=None, password_store=password_store)
     args.extend([f"--user-data-dir={profile_dir}", url])
     env = {**os.environ, "TZ": timezone}
@@ -375,6 +420,11 @@ def close_profile_browser(profile_dir: Path) -> None:
         if meta is not None:
             stop_browser_process(meta.pid)
             clear_browser_metadata(profile_dir)
+        orphan_pid = singleton_lock_pid(profile_dir)
+        if orphan_pid is not None:
+            stop_browser_process(orphan_pid)
+        with contextlib.suppress(OSError):
+            (profile_dir / "DevToolsActivePort").unlink()
 
 
 def shutdown_idle_browser(profile_dir: Path, max_concurrency: int) -> None:
@@ -384,3 +434,8 @@ def shutdown_idle_browser(profile_dir: Path, max_concurrency: int) -> None:
             if meta is not None:
                 stop_browser_process(meta.pid)
                 clear_browser_metadata(profile_dir)
+            orphan_pid = singleton_lock_pid(profile_dir)
+            if orphan_pid is not None:
+                stop_browser_process(orphan_pid)
+            with contextlib.suppress(OSError):
+                (profile_dir / "DevToolsActivePort").unlink()

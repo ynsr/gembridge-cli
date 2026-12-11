@@ -19,6 +19,7 @@ class SelectorSet:
     verification_indicator: tuple[str, ...]
     tool_activity_indicator: tuple[str, ...]
     approval_card: tuple[str, ...]
+    task_mode_button: tuple[str, ...]
 
 
 _DEFAULTS = SelectorSet(
@@ -74,6 +75,13 @@ _DEFAULTS = SelectorSet(
         '[role="dialog"]:has-text("Allow")',
         ".mcp-confirmation-card",
     ),
+    task_mode_button=(
+        'button[data-test-id*="task-mode"]',
+        'button[role="tab"]:text-is("Task")',
+        '[role="radio"]:text-is("Task")',
+        'button[aria-label="Task"]',
+        'button[aria-label="Task mode"]',
+    ),
 )
 
 
@@ -91,4 +99,5 @@ def build_selectors(overrides: SelectorsConfig | None = None) -> SelectorSet:
         verification_indicator=(*overrides.verification_indicator, *_DEFAULTS.verification_indicator),
         tool_activity_indicator=(*overrides.tool_activity_indicator, *_DEFAULTS.tool_activity_indicator),
         approval_card=(*overrides.approval_card, *_DEFAULTS.approval_card),
+        task_mode_button=(*overrides.task_mode_button, *_DEFAULTS.task_mode_button),
     )
