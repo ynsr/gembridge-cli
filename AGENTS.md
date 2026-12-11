@@ -31,6 +31,7 @@ All default tests pass offline — Playwright and HTTP are mocked; live tests ar
 - stdout carries data only; logs, prompts, and errors go to stderr.
 - Delete superseded code instead of deprecating; keep every command within the documented exit codes and never accept secrets in CLI flags.
 - **Calling agents MUST NEVER switch profiles on `RATE_LIMITED` (exit 6) or `NEEDS_HUMAN` (exit 5).** Stop and report to the human instead.
+- Dialog handling is fail-closed (`UNKNOWN_DIALOG`/`TOS_REQUIRED` → halt profile, exit 5). If a new benign Gemini modal appears, capture its exact text/buttons and add it as an explicit `KnownDismissDialog` fixture in `backend.py` with a matching unit test in `tests/test_pacing_and_dialogs.py` — never add generic dismiss heuristics.
 
 ## CLI Help Contract
 

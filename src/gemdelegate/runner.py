@@ -21,7 +21,7 @@ from .backend import AskResponse, GeminiBackend, PlaywrightBackend
 from .config import ApprovalMode, Config, ProfileConfig, TypingMode
 from .errors import GemdelegateError
 from .locking import active_slot_count
-from .model_match import DEFAULT_FALLBACK_MODEL, excerpt_text
+from .model_match import DEFAULT_FALLBACK_MODEL, DEFAULT_FREE_MODEL, excerpt_text
 from .pacing import enforce_pacing, record_prompt_sent
 from .pool import AcquiredProfile, resolve_and_acquire_profile, resolve_profile_for_status
 from .prompt import prepare_prompt
@@ -80,7 +80,7 @@ def resolve_model(
     for item in (cli_model, environ.get("GEMDELEGATE_MODEL"), profile.default_model):
         if item and item.strip():
             return item.strip()
-    return DEFAULT_FALLBACK_MODEL
+    return DEFAULT_FREE_MODEL if profile.type == "free" else DEFAULT_FALLBACK_MODEL
 
 
 def _utc_iso() -> str:
