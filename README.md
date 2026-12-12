@@ -1,6 +1,6 @@
 # gemdelegate (`gmd`)
 
-CLI bridge to Gemini Web (`gemini.google.com`) via a headed, long-lived Chrome/Chromium/Brave browser over loopback CDP (`connect_over_cdp`), paired with [`GemBridge`](https://github.com/mingzi206-gh/GemBridge) Local MCP Hub pull execution (`gmd mcp-stdio`).
+CLI bridge to Gemini Web (`gemini.google.com`) via a headed, long-lived Chrome/Chromium/Brave browser over loopback CDP (`connect_over_cdp`), paired with [`GemBridge`](https://github.com/mingzi206-gh/GemBridge) Local MCP Hub execution (`gmd mcp-stdio`, inline prompt + `report_task_done` by default, or `--pull-task`).
 
 > **Disclaimer:** No browser or protocol design makes Google account flags or rate limits impossible. `gemdelegate` enforces deterministic pacing, proxy/GeoIP/country pinning, identity verification, and fail-closed halts so human review is requested instead of retrying blindly.
 
@@ -19,7 +19,7 @@ Dev setup: `uv sync`, then `make check` (`ruff`, `mypy`, `pytest --cov >= 75%`, 
 gmd profile add work --type paid               # create a profile
 gmd login --profile work --expected-email side@example.com  # human signs in via headed browser
 gmd doctor                                     # check deps, browser, proxy, GeoIP, auth, GemBridge hub
-gmd ask --repo ~/projects/app 'Explain diff'   # enqueue task, wake @Gembridge, emit result
+gmd ask --repo ~/projects/app 'Explain diff'   # send inline prompt to @Gembridge, report via MCP
 gmd ask --continue --repo ~/projects/app 'Next' # continue last saved chat for (profile, repo)
 gmd ask --prompt-file prompt.txt --output json # read prompt from file, emit JSON (untrusted=true)
 gmd task status --json                         # inspect queued and recent MCP tasks
@@ -30,7 +30,7 @@ gmd status --json                              # inspect proxy, timezone, auth, 
 
 ## Commands
 
-- `ask` — Enqueue a prompt and wake `@Gembridge` (or use `--allow-dom-fallback` on MCP hub failure). Flags: `--file`/`-f`/`--prompt-file`, `--repo`/`--repo-path`, `--profile`/`-p`, `--model`/`-m`/`--web-model` (accepts comma/pipe-separated candidates and enforces mode/model gates), `--chat-url`, `--continue` (reuse last saved chat per profile and repo), `--headed`/`--headless`, `--allow-dom-fallback`, `--approval-mode` (`always_allow|allow_once|manual`), `--no-nudge`, `--acceptance` (repeatable host command), `--acceptance-retries`, `--acceptance-timeout`, `--stream`, `--dump-dom <dir>` (on `UI_SELECTOR_FAILED`, write sanitized DOM HTML, files `0600`, dir `0700`), `--output`/`-o`, `--json`.
+- `ask` — Send the full prompt inline to `@Gembridge` and collect structured completion via `gmd__report_task_done` (pass `--pull-task` to use `gmd__get_pending_task`, or `--allow-dom-fallback` on MCP hub failure). Flags: `--file`/`-f`/`--prompt-file`, `--repo`/`--repo-path`, `--profile`/`-p`, `--model`/`-m`/`--web-model` (accepts comma/pipe-separated candidates and enforces mode/model gates), `--chat-url`, `--continue` (reuse last saved chat per profile and repo), `--headed`/`--headless`, `--allow-dom-fallback`, `--pull-task`, `--approval-mode` (`always_allow|allow_once|manual`), `--no-nudge`, `--acceptance` (repeatable host command), `--acceptance-retries`, `--acceptance-timeout`, `--stream`, `--dump-dom <dir>` (on `UI_SELECTOR_FAILED`, write sanitized DOM HTML, files `0600`, dir `0700`), `--output`/`-o`, `--json`.
 - `mcp-stdio` — Run the stdlib-only JSON-RPC 2.0 stdio MCP server (`get_pending_task`, `report_task_done`) for `GemBridge` Local MCP Hub.
 - `task` — Inspect and cancel queued MCP tasks (`status [TASK_ID]`, `cancel <TASK_ID> --reason ...`).
 - `browser` — Inspect and stop long-lived profile browser processes (`status`, `stop`).
@@ -51,7 +51,7 @@ Config lives at `GEMDELEGATE_CONFIG_DIR/config.toml` (defaults to platformdirs u
 - `[browser]` — `headed_default = true`, `keep_alive = true`, `webrtc_js_patch = false`.
 - `[pacing]` — Deterministic fixed spacing: `min_delay_s = 5.0`, `daily_cap = 50`, `model_cooldown_s = 0.0`, `wait_for_delay = true` (no random jitter).
 - `[limits]` — `timeout_s = 300`, `lock_wait_s = 180`, `poll_interval_ms = 150`, `settle_ms = 2500`, `login_timeout_s = 600`, `pace_after_click_s = 2.0`, `typing_mode = "insert"` (`"typed"` is optional, off by default, unverified with no ToS-safety claim, and never used in Developer/MCP mode).
-- `[mcp]` — `enabled = true`, `app_mention = "@Gembridge"`, `gembridge_health_url = "http://127.0.0.1:8787/health"`, `task_ttl_s = 600`, `max_prompt_bytes = 44000`, `nudge_enabled = true`, `nudge_wait_s = 30.0`, `acceptance_timeout_s = 120.0`, `acceptance_retries = 1`, `tunnel_url = ""`, `[mcp.workspace_roots]` (`"" = "~/projects"`, `"@dev" = "~/dev"`).
+- `[mcp]` — `enabled = true`, `task_delivery = "inline"` (`"inline"` | `"pull"`), `app_mention = "@Gembridge"`, `gembridge_health_url = "http://127.0.0.1:8787/health"`, `task_ttl_s = 600`, `max_prompt_bytes = 44000` (applies to pull mode), `nudge_enabled = true`, `nudge_wait_s = 30.0`, `acceptance_timeout_s = 120.0`, `acceptance_retries = 1`, `tunnel_url = ""`, `[mcp.workspace_roots]` (`"" = "~/projects"`, `"@dev" = "~/dev"`).
 - `[approvals]` — `default_mode = "always_allow"`, `allowed_apps = ["Gembridge"]`, `max_auto_approvals_per_ask = 25`, `max_same_tool_always_repeats = 2`, `click_delay_ms = 2500`, `manual_timeout_s = 120.0`, `[approvals.per_tool]`.
 
 Guides:

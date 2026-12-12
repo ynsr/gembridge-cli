@@ -20,6 +20,7 @@ TimezoneMode = Literal["strict", "auto"]
 PasswordStore = Literal["basic", "auto"]
 ApprovalMode = Literal["always_allow", "allow_once", "manual"]
 TypingMode = Literal["insert", "typed"]
+TaskDelivery = Literal["inline", "pull"]
 
 _PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
@@ -126,6 +127,7 @@ class LimitsConfig(pydantic.BaseModel):
 class McpConfig(pydantic.BaseModel):
     model_config = {"extra": "forbid"}
     enabled: bool = True
+    task_delivery: TaskDelivery = "inline"
     app_mention: str = "@Gembridge"
     gembridge_health_url: str = "http://127.0.0.1:8787/health"
     task_ttl_s: int = 600

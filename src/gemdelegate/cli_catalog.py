@@ -58,13 +58,13 @@ def register_cli_help_catalog() -> None:
                 safety=("mutates-remote",),
                 key_flags=(
                     "--file/-f/--prompt-file, --repo/--repo-path, --profile/-p,"
-                    " --model/-m/--web-model, --continue, --headed/--headless, --allow-dom-fallback, --approval-mode,"
-                    " --no-nudge, --acceptance, --acceptance-retries, --acceptance-timeout,"
+                    " --model/-m/--web-model, --continue, --headed/--headless, --allow-dom-fallback, --pull-task,"
+                    " --approval-mode, --no-nudge, --acceptance, --acceptance-retries, --acceptance-timeout,"
                     " --stream, --dump-dom, --output/-o, --json"
                 ),
                 constraints=(
-                    "MCP pull mode by default; --allow-dom-fallback only on MCP hub errors."
-                    " Never switch profiles on exit 5 or 6."
+                    "MCP inline mode by default (--pull-task for pull mode); --allow-dom-fallback only on MCP hub"
+                    " errors. Never switch profiles on exit 5 or 6."
                 ),
                 examples=(
                     "gemdelegate ask 'Hello'",

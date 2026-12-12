@@ -280,7 +280,12 @@ def test_execute_ask_mcp_pull_mode_reported_and_unreported(monkeypatch, tmp_path
         assert res.changed_files == ("a.py",)
         assert res.commands_run == ("pytest",)
         assert res.untrusted is True
-        assert "@Gembridge" in fb_reported.calls[0]["prompt"]
+        sent_prompt = fb_reported.calls[0]["prompt"]
+        assert "@Gembridge" in sent_prompt
+        assert "Implement feature" in sent_prompt
+        assert "Workspace:" in sent_prompt
+        assert "gmd__report_task_done" in sent_prompt
+        assert "gmd__get_pending_task" not in sent_prompt
 
         # DOM settles without calling report_task_done -> completed_unreported
         fb_unreported = FakeBackend(chunks=["Fallback DOM answer"])
@@ -384,6 +389,120 @@ def test_execute_ask_mcp_unavailable_and_allow_dom_fallback_safety(monkeypatch, 
             )
         assert exc_rl.value.code == "RATE_LIMITED"
         assert exc_rl.value.exit_code == EXIT_RATE_LIMITED
+    finally:
+        stop.set()
+        t.join(timeout=1.0)
+
+
+def test_execute_ask_inline_large_prompt_and_pull_task_override(monkeypatch, tmp_path):
+    import re
+
+    from typer.testing import CliRunner
+
+    from gemdelegate.cli import app
+    from gemdelegate.task_queue import report_task_done
+
+    monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
+    port, t, stop = _start_socks5_ok()
+    try:
+        pdir = tmp_path / "data" / "profiles" / "mcp3"
+        cfg = Config(
+            default_profile="mcp3",
+            profiles={"mcp3": ProfileConfig(type="paid", user_data_dir=str(pdir))},
+        )
+        cfg.proxy.url = f"socks5://127.0.0.1:{port}"
+        cfg.pacing.min_delay_s = 0.0
+        tz_t = httpx.MockTransport(
+            lambda _req: httpx.Response(200, json={"ip": "1.2.3.4", "timezone": "America/New_York"})
+        )
+        hub_ok = httpx.MockTransport(lambda _req: httpx.Response(200, json={"status": "ok"}))
+
+        def _auto_report(sent: str) -> None:
+            m = re.search(r'task_id="([^"]+)"', sent)
+            assert m is not None
+            report_task_done(m.group(1), outcome="completed", summary="ok")
+
+        # 1. Default inline mode accepts >44 KB prompt without hitting GemBridge pull cap
+        big_prompt = "x" * 45_000
+        fb_big = FakeBackend(chunks=["DOM"], on_ask=_auto_report)
+        res_big = execute_ask(
+            cfg,
+            prompt_arg=big_prompt,
+            cwd=tmp_path,
+            backend=fb_big,
+            geoip_transport=tz_t,
+            hub_transport=hub_ok,
+        )
+        assert res_big.status == "ok"
+        assert big_prompt in fb_big.calls[0]["prompt"]
+        assert "gmd__get_pending_task" not in fb_big.calls[0]["prompt"]
+
+        # 2. pull_task=True uses gmd__get_pending_task and enforces 44 KB cap
+        fb_pull = FakeBackend(chunks=["DOM"], on_ask=_auto_report)
+        res_pull = execute_ask(
+            cfg,
+            prompt_arg="Short pull task",
+            cwd=tmp_path,
+            pull_task=True,
+            backend=fb_pull,
+            geoip_transport=tz_t,
+            hub_transport=hub_ok,
+        )
+        assert res_pull.status == "ok"
+        assert "gmd__get_pending_task" in fb_pull.calls[0]["prompt"]
+        assert "Short pull task" not in fb_pull.calls[0]["prompt"]
+
+        with pytest.raises(GemdelegateError) as exc_big_pull:
+            execute_ask(
+                cfg,
+                prompt_arg=big_prompt,
+                cwd=tmp_path,
+                pull_task=True,
+                backend=fb_pull,
+                geoip_transport=tz_t,
+                hub_transport=hub_ok,
+            )
+        assert exc_big_pull.value.code == "INVALID_INPUT"
+
+        # 3. cfg.mcp.task_delivery = "pull" also selects pull mode
+        cfg.mcp.task_delivery = "pull"
+        fb_cfg_pull = FakeBackend(chunks=["DOM"], on_ask=_auto_report)
+        res_cfg_pull = execute_ask(
+            cfg,
+            prompt_arg="Config pull task",
+            cwd=tmp_path,
+            backend=fb_cfg_pull,
+            geoip_transport=tz_t,
+            hub_transport=hub_ok,
+        )
+        assert res_cfg_pull.status == "ok"
+        assert "gmd__get_pending_task" in fb_cfg_pull.calls[0]["prompt"]
+
+        # 4. CLI --pull-task flag wiring
+        captured: list[bool] = []
+
+        def _fake_execute_ask(_cfg: Config, **kwargs):
+            from gemdelegate.runner import AskResult
+
+            captured.append(bool(kwargs.get("pull_task")))
+            return AskResult(
+                response="ok",
+                model="pro",
+                profile="mcp3",
+                profile_type="paid",
+                chat_url="https://gemini.google.com/app/1",
+                repo_path=None,
+                elapsed_ms=10,
+                completed_at="2026-01-01T00:00:00Z",
+            )
+
+        monkeypatch.setattr("gemdelegate.cli.execute_ask", _fake_execute_ask)
+        runner = CliRunner()
+        r1 = runner.invoke(app, ["ask", "hi"])
+        r2 = runner.invoke(app, ["ask", "hi", "--pull-task"])
+        assert r1.exit_code == 0
+        assert r2.exit_code == 0
+        assert captured == [False, True]
     finally:
         stop.set()
         t.join(timeout=1.0)

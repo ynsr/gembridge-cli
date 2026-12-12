@@ -10,6 +10,7 @@ import pytest
 from gemdelegate.errors import GemdelegateError
 from gemdelegate.task_queue import (
     MAX_REPORT_SUMMARY_BYTES,
+    build_inline_prompt,
     build_wakeup_prompt,
     check_gembridge_health,
     claim_task,
@@ -103,6 +104,16 @@ def test_enqueue_prompt_size_cap_and_summary_truncation(tmp_path):
         )
     assert exc_info.value.code == "INVALID_INPUT"
 
+    # max_prompt_bytes=None (inline mode) bypasses the 44 KB MCP pull cap
+    rec_large = enqueue_task(
+        oversized,
+        repo_path=None,
+        workspace_roots={},
+        max_prompt_bytes=None,
+        now=2999.0,
+    )
+    assert len(rec_large.prompt) == 44_001
+
     rec = enqueue_task("ok", repo_path=None, workspace_roots={}, now=3000.0)
     huge_summary = "A" * (MAX_REPORT_SUMMARY_BYTES + 5000)
     rep = report_task_done(rec.task_id, outcome="completed", summary=huge_summary, now=3001.0)
@@ -159,3 +170,33 @@ def test_wakeup_prompt_and_gembridge_health():
     )
     assert err_ok is False
     assert "unreachable" in err_detail
+
+
+def test_build_inline_prompt_variants():
+    full = build_inline_prompt(
+        "Fix the failing test",
+        "abc12345",
+        workspace_hint="personal/gemdelegate",
+        app_mention="@Gembridge",
+        include_mention=True,
+    )
+    assert full.startswith("@Gembridge\nWorkspace: personal/gemdelegate\n\nFix the failing test\n\n")
+    assert 'task_id="abc12345"' in full
+    assert "gmd__report_task_done" in full
+    assert "gmd__get_pending_task" not in full
+
+    no_mention = build_inline_prompt(
+        "Follow up",
+        "abc12345",
+        workspace_hint="personal/gemdelegate",
+        include_mention=False,
+    )
+    assert "@Gembridge" not in no_mention
+    assert no_mention.startswith("Workspace: personal/gemdelegate\n\nFollow up\n\n")
+    assert "gmd__report_task_done" in no_mention
+
+    bare = build_inline_prompt("Just text", "abc12345", workspace_hint="", include_mention=False)
+    assert "@Gembridge" not in bare
+    assert "Workspace:" not in bare
+    assert bare.startswith("Just text\n\n")
+    assert "gmd__report_task_done" in bare

@@ -1,8 +1,8 @@
 # GemBridge Local MCP Hub Setup & M7 Supervised Live Test Protocol
 
-`gemdelegate` (`gmd`) integrates with [`GemBridge`](https://github.com/mingzi206-gh/GemBridge) using a 2-tool pull model:
+`gemdelegate` (`gmd`) integrates with [`GemBridge`](https://github.com/mingzi206-gh/GemBridge) using inline prompt delivery by default (with an optional 2-tool pull mode via `--pull-task` or `[mcp] task_delivery = "pull"`):
 
-1. `gmd ask` writes a single-use task (`<= 44,000` bytes) to the local task queue (`state_dir()/tasks/<task_id>.json`) and sends Gemini a short `@Gembridge` wake-up prompt containing `task_id`.
+1. `gmd ask` registers a task in the local task queue (`state_dir()/tasks/<task_id>.json`) and sends the full prompt (plus `@Gembridge`, mapped `Workspace:` hint, and `gmd__report_task_done` instructions) directly in Gemini Web. In pull mode (`--pull-task`), it instead sends a short wake-up prompt (`<= 44,000` bytes) and Gemini fetches the prompt via `gmd__get_pending_task`.
 2. Gemini Web invokes `GemBridge` over OAuth 2.1 + public HTTPS (see [tunnels.md](tunnels.md)).
 3. `GemBridge`'s Local MCP Hub (**Direct** mode) bridges `gmd mcp-stdio` as server `gmd`, exposing `gmd__get_pending_task` and `gmd__report_task_done`.
 4. `gmd` handles `@Gembridge` approval cards (M5b), receives the structured completion report from `report_task_done` (or falls back to DOM settle if unreported), and emits the result (`untrusted=true`).
@@ -30,7 +30,7 @@
    - `gmd__report_task_done` (`readOnlyHint=false`, `destructiveHint=false`, `idempotentHint=true`, `openWorldHint=false`)
 6. In Gemini Web (`@Gembridge` connected app settings), click **Sync schema**.
 
-> **Payload cap note:** `GemBridge` (`mcp_hub.py`) caps bridged stdio tool output at **48 KB per block / 64 KB total**. `gemdelegate` enforces a default `44,000`-byte prompt limit (`[mcp].max_prompt_bytes`) so claimed task payloads stay comfortably inside that limit.
+> **Payload cap note:** `GemBridge` (`mcp_hub.py`) caps bridged stdio tool output at **48 KB per block / 64 KB total**. In pull mode (`--pull-task` / `task_delivery = "pull"`), `gemdelegate` enforces a default `44,000`-byte prompt limit (`[mcp].max_prompt_bytes`) so claimed task payloads stay comfortably inside that limit. Default inline mode bypasses GemBridge on input and is not subject to this 44 KB cap.
 
 ---
 
@@ -41,6 +41,7 @@ Configure `GemBridge` with `~/projects` as the primary workspace and `~/dev` as 
 ```toml
 [mcp]
 enabled = true
+task_delivery = "inline"
 app_mention = "@Gembridge"
 gembridge_health_url = "http://127.0.0.1:8787/health"
 task_ttl_s = 600
@@ -137,10 +138,10 @@ Review the per-field report (`task_mode_button`, `composer`, `send_button`, `mod
    ```
    - **Pass criteria:** Card is clicked automatically after `click_delay_ms`, `approvals_audit.jsonl` records `click_always` for `Gembridge`, and `result.status == "ok"`.
 
-#### T6 — Payload Size Cap & `report_task_done`
-1. Verify local rejection of oversized prompt (>44,000 bytes) before any browser call:
+#### T6 — Payload Size Cap (Pull Mode) & `report_task_done`
+1. Verify local rejection of oversized prompt (>44,000 bytes) in pull mode before any browser call:
    ```bash
-   python3 -c 'print("x" * 45000)' | gmd ask --profile <dev-profile> --json
+   python3 -c 'print("x" * 45000)' | gmd ask --profile <dev-profile> --pull-task --json
    ```
    - **Pass criteria:** Fails immediately with `INVALID_INPUT` (no browser prompt sent; daily prompt budget not consumed).
 2. Run a normal workspace task under `~/dev` (`@dev`) to verify workspace mapping and `report_task_done`:

@@ -136,12 +136,12 @@ def enqueue_task(
     repo_path: Path | None,
     workspace_roots: dict[str, str],
     ttl_s: int = 600,
-    max_prompt_bytes: int = MAX_TASK_PROMPT_BYTES,
+    max_prompt_bytes: int | None = MAX_TASK_PROMPT_BYTES,
     now: float | None = None,
 ) -> TaskRecord:
     """Create and persist a single-use pending task under state_dir()/tasks."""
     prompt_bytes = len(prompt.encode("utf-8"))
-    if prompt_bytes > max_prompt_bytes:
+    if max_prompt_bytes is not None and prompt_bytes > max_prompt_bytes:
         raise GemdelegateError(
             "INVALID_INPUT",
             f"prompt size ({prompt_bytes} bytes) exceeds MCP limit ({max_prompt_bytes} bytes)",
@@ -308,6 +308,30 @@ def build_wakeup_prompt(
         return body
     mention = app_mention.strip() or "@Gembridge"
     return f"{mention} {body}"
+
+
+def build_inline_prompt(
+    prompt: str,
+    task_id: str,
+    workspace_hint: str = "",
+    app_mention: str = "@Gembridge",
+    *,
+    include_mention: bool = True,
+) -> str:
+    """Build the inline MCP prompt containing the full request and report_task_done instructions."""
+    header_lines: list[str] = []
+    if include_mention:
+        header_lines.append(app_mention.strip() or "@Gembridge")
+    if workspace_hint.strip():
+        header_lines.append(f"Workspace: {workspace_hint.strip()}")
+    footer = (
+        f'When finished, call gmd__report_task_done with task_id="{task_id}", '
+        'outcome ("completed"|"blocked"|"failed"), summary, changed_files, and commands_run.'
+    )
+    body = prompt.strip()
+    if header_lines:
+        return "\n".join(header_lines) + f"\n\n{body}\n\n{footer}"
+    return f"{body}\n\n{footer}"
 
 
 def check_gembridge_health(
