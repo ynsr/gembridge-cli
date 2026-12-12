@@ -3,7 +3,7 @@
 **Issue:** `ynsr/gemdelegate#5`  
 **Counterpart Issue:** `ynsr/workagent#269` (parent: `ynsr/workagent#267`)  
 **Date:** 2026-12-12  
-**Status:** Draft (pending user review before implementation plan)
+**Status:** Approved (plan ready for implementation)
 
 ---
 
@@ -14,7 +14,7 @@ Harden `gemdelegate` (`gmd`) as a first-class backend for external harness orche
 ### Deliverables (6 Improvements)
 1. **Early `task_id` in NDJSON streaming** (`start` event + `task` event on acceptance-retry turns).
 2. **Graceful `SIGTERM` / `SIGINT` task cleanup** in `gmd ask` (cancel active pending/claimed MCP task + release slot lease + clean exit `143`/`130`).
-3. **20-minute default task TTL & automatic `--timeout` alignment** (`McpConfig.task_ttl_s = 1200`, auto-clamp `max(cfg.mcp.task_ttl_s, ceil(effective_timeout_s) + 60)`, plus explicit `--task-ttl <seconds>` override).
+3. **30-minute default task TTL & automatic `--timeout` alignment** (`McpConfig.task_ttl_s = 1800`, auto-clamp `max(cfg.mcp.task_ttl_s, ceil(effective_timeout_s) + 60)`, plus explicit `--task-ttl <seconds>` override).
 4. **Continuation mode for `--chat-url`** by allowing `--continue --chat-url <url>` together (`is_continuation=True`, `include_mention=False`).
 5. **Opt-in `--strict-outcome` exit codes** (`9` `TASK_BLOCKED` for `outcome="blocked"`, `10` `TASK_FAILED` for `outcome="failed"`, preserving exit `0` by default).
 6. **Offline model discovery CLI (`gmd models --json`)** + `"default": bool` field in `gmd profile list --json`.
@@ -101,21 +101,21 @@ Harden `gemdelegate` (`gmd`) as a first-class backend for external harness orche
 
 ---
 
-### 2.3 Default 20-Minute Task TTL & `--timeout` Alignment / `--task-ttl`
+### 2.3 Default 30-Minute Task TTL & `--timeout` Alignment / `--task-ttl`
 
 **Current state:**
 - `McpConfig.task_ttl_s: int = 600` (10 minutes) in `src/gemdelegate/config.py`.
 - `runner.py:147` passes `ttl_s=ctx.cfg.mcp.task_ttl_s` unconditionally, ignoring `--timeout`.
 
 **Design:**
-1. Raise default `McpConfig.task_ttl_s` from `600` to `1200` (20 minutes) in `src/gemdelegate/config.py`.
+1. Raise default `McpConfig.task_ttl_s` from `600` to `1800` (30 minutes) in `src/gemdelegate/config.py`.
 2. Add CLI option `--task-ttl` (`int | None = None`) on `gmd ask` in `src/gemdelegate/cli.py` and parameter `task_ttl_s: int | None = None` on `execute_ask()` in `src/gemdelegate/runner.py`:
    - Validation: if `task_ttl_s is not None` and `task_ttl_s <= 0`, raise `GemdelegateError("INVALID_INPUT", "task_ttl_s must be > 0", "pass a positive number of seconds to --task-ttl")`.
    - Also validate `timeout_s`: if `timeout_s is not None` and (`math.isnan(timeout_s)` or `timeout_s <= 0`), raise `GemdelegateError("INVALID_INPUT", ...)`.
 3. Compute `effective_task_ttl_s` via a dedicated helper `resolve_task_ttl_s(cfg_ttl_s: int, effective_timeout_s: float, cli_task_ttl_s: int | None) -> int`:
    - If `cli_task_ttl_s is not None`: return `int(cli_task_ttl_s)` (explicit caller override wins).
    - Otherwise: return `max(cfg_ttl_s, math.ceil(effective_timeout_s) + 60)`.
-   - Example: default `cfg_ttl_s = 1200`, `--timeout 1200` -> `effective_task_ttl_s = 1260`; `--timeout 300` -> `1200`; `--task-ttl 1800` -> `1800`.
+   - Example: default `cfg_ttl_s = 1800`, `--timeout 1800` -> `effective_task_ttl_s = 1860`; `--timeout 300` -> `1800`; `--task-ttl 2400` -> `2400`.
 4. Pass `effective_task_ttl_s` into `enqueue_task(..., ttl_s=effective_task_ttl_s)` in `_run_turn()`.
 
 ---
@@ -192,8 +192,8 @@ Harden `gemdelegate` (`gmd`) as a first-class backend for external harness orche
      - Resolves target profile: explicit `profile_name` (raises `PROFILE_NOT_FOUND` if unknown), else `cfg.default_profile` if set and present, else first enabled profile, else `None`.
      - Computes `default_model` for the target profile via `resolve_model(None, prof, env=env)` (or `DEFAULT_FALLBACK_MODEL` if no profile exists).
      - Collects deduplicated model entries in priority order:
-       1. Target profile's `default_model` tokens (if configured),
-       2. `GEMDELEGATE_MODEL` env tokens (if set),
+       1. `GEMDELEGATE_MODEL` env tokens (if set),
+       2. Target profile's `default_model` tokens (if configured),
        3. Other configured profiles' `default_model` tokens,
        4. Built-in defaults (`parse_model_candidates(DEFAULT_FALLBACK_MODEL)` + `parse_model_candidates(DEFAULT_FREE_MODEL)` -> `["Neon", "Hydrogen"]`).
      - JSON payload (`--json` / `-o json`):
@@ -240,26 +240,26 @@ Per `AGENTS.md`:
 ## 4. Verification & Testing Strategy
 
 All unit tests run offline (no live Chrome/network):
-1. **Stream `task_id` & `task` events (`tests/test_output_and_cli.py` / `tests/test_runner.py`):**
+1. **Stream `task_id` & `task` events (`tests/unit/test_output.py` / `tests/unit/test_runner.py`):**
    - MCP inline/pull mode emits `start` with non-empty `task_id` matching the enqueued task and `done.task_id`.
    - DOM fallback (`--no-prefix` / `--allow-dom-fallback` when hub down) emits `start` with `"task_id": null`.
    - Acceptance retry emits a `{"type": "task", "task_id": "<new_id>", "attempt": 1, ...}` event with the retry task's ID.
-2. **Signal cleanup (`tests/test_runner.py` & `tests/test_cli_main.py`):**
+2. **Signal cleanup (`tests/unit/test_runner.py` & `tests/unit/test_cli_main.py`):**
    - Raising `SignalTerminated(signal.SIGTERM)` or `KeyboardInterrupt` during `backend.ask` cancels the active MCP task (`status == "cancelled"`, `cancel_reason == "signal"`), releases the slot lease, and exits `143` / `130`.
    - Cancelling an already-reported task on signal does not mask the signal exit code.
    - Calling `execute_ask` from a worker thread skips `signal.signal` installation cleanly.
-3. **TTL alignment & `--task-ttl` (`tests/test_runner.py` & `tests/test_config.py`):**
-   - Default `McpConfig().task_ttl_s == 1200`.
-   - `--timeout 1500` auto-clamps task TTL to `1560`.
-   - `--timeout 300` keeps `1200`.
-   - `--task-ttl 1800` overrides auto-clamping; `--task-ttl 0` fails with exit `2` (`INVALID_INPUT`).
-4. **`--continue --chat-url` (`tests/test_runner.py`):**
+3. **TTL alignment & `--task-ttl` (`tests/unit/test_runner.py` & `tests/unit/test_config.py`):**
+   - Default `McpConfig().task_ttl_s == 1800`.
+   - `--timeout 2100` auto-clamps task TTL to `2160`.
+   - `--timeout 300` keeps `1800`.
+   - `--task-ttl 2400` overrides auto-clamping; `--task-ttl 0` fails with exit `2` (`INVALID_INPUT`).
+4. **`--continue --chat-url` (`tests/test_continue_session.py`):**
    - `--continue --chat-url https://gemini.google.com/app/abc` succeeds without a saved session, passes `is_continuation=True`, and omits `@Gembridge` from the prompt.
    - `--chat-url https://gemini.google.com/app/abc` without `--continue` still passes `is_continuation=False` and includes `@Gembridge`.
-5. **`--strict-outcome` (`tests/test_cli_main.py`):**
+5. **`--strict-outcome` (`tests/unit/test_cli_main.py`):**
    - Default (no flag): `outcome="blocked"` and `outcome="failed"` exit `0`.
    - With `--strict-outcome`: `outcome="completed"` -> `0`, `outcome="blocked"` -> `9`, `outcome="failed"` -> `10`, and `done` JSON/JSONL is still written to stdout.
-6. **`gmd models` & `gmd profile list --json` (`tests/test_cli_models.py` & `tests/test_profile_cli.py`):**
+6. **`gmd models` & `gmd profile list --json` (`tests/test_models_cli.py`):**
    - `gmd profile list --json` includes `"default": true` for `cfg.default_profile` and `false` for others.
    - `gmd models --json` returns expected structure with profile override, env override, unknown profile error (`PROFILE_NOT_FOUND`, exit `2`), and empty-config fallback (`Neon`, `Hydrogen`).
 7. **Full gate:** `make check` (`ruff` + `mypy` + `pytest` >=75% cov + `scripts/verify-cli`).
