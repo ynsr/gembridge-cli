@@ -109,3 +109,17 @@ def test_login_cmd_json_and_text(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     res_text = runner.invoke(cli.app, ["login", "--profile", "work", "--expected-email", "side@example.com"])
     assert res_text.exit_code == 0
     assert "Authenticated profile 'work'" in res_text.stdout
+
+
+def test_main_exits_143_on_signal_terminated(monkeypatch: pytest.MonkeyPatch) -> None:
+    import signal
+
+    from gemdelegate.errors import SignalTerminated
+
+    def _boom(*_args: object, **_kwargs: object) -> None:
+        raise SignalTerminated(signal.SIGTERM)
+
+    monkeypatch.setattr(cli, "app", _boom)
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 143

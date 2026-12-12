@@ -573,3 +573,101 @@ def test_execute_ask_emits_task_id_in_on_start_and_on_task_for_retries(tmp_path,
     assert retry_tasks[0][1] == 1
     assert retry_tasks[0][0] != started[0][4]
     assert res.task_id == retry_tasks[0][0]
+
+
+def test_signal_terminated_cancels_active_task_and_releases_slot(tmp_path, monkeypatch) -> None:
+    import signal
+
+    from gemdelegate.backend import FakeBackend
+    from gemdelegate.config import Config, ProfileConfig
+    from gemdelegate.errors import SignalTerminated
+    from gemdelegate.locking import active_slot_count
+    from gemdelegate.runner import execute_ask
+    from gemdelegate.task_queue import get_task
+
+    monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("GEMDELEGATE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr("gemdelegate.runner.verify_proxy_running", lambda *a, **kw: None)
+
+    cfg = Config(default_profile="work", profiles={"work": ProfileConfig(type="paid", default_model="Neon")})
+    cfg.mcp.enabled = True
+    cfg.pacing.min_delay_s = 0.0
+    captured_tid: list[str] = []
+
+    class _InterruptBackend(FakeBackend):
+        async def ask(self, **kwargs):
+            captured_tid.append(kwargs["task_id"])
+            raise SignalTerminated(signal.SIGTERM)
+
+    with pytest.raises(SignalTerminated) as exc_info:
+        execute_ask(
+            cfg,
+            prompt_arg="hello",
+            backend=_InterruptBackend(),
+            geoip_transport=httpx.MockTransport(
+                lambda r: httpx.Response(200, json={"ip": "1.2.3.4", "timezone": "America/New_York"})
+            ),
+            hub_transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"ok": True})),
+        )
+    assert exc_info.value.exit_code == 143
+    rec = get_task(captured_tid[0])
+    assert rec is not None
+    assert rec.status == "cancelled"
+    assert rec.cancel_reason == "signal"
+    assert active_slot_count(tmp_path / "data" / "profiles" / "work", 1) == 0
+
+
+def test_signal_on_already_reported_task_does_not_mask_exit(tmp_path, monkeypatch) -> None:
+    import signal
+
+    from gemdelegate.backend import FakeBackend
+    from gemdelegate.config import Config, ProfileConfig
+    from gemdelegate.errors import SignalTerminated
+    from gemdelegate.runner import execute_ask
+    from gemdelegate.task_queue import report_task_done
+
+    monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("GEMDELEGATE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr("gemdelegate.runner.verify_proxy_running", lambda *a, **kw: None)
+
+    cfg = Config(default_profile="work", profiles={"work": ProfileConfig(type="paid", default_model="Neon")})
+    cfg.mcp.enabled = True
+    cfg.pacing.min_delay_s = 0.0
+
+    class _ReportedThenKilled(FakeBackend):
+        async def ask(self, **kwargs):
+            report_task_done(kwargs["task_id"], outcome="completed", summary="done")
+            raise SignalTerminated(signal.SIGTERM)
+
+    with pytest.raises(SignalTerminated):
+        execute_ask(
+            cfg,
+            prompt_arg="hello",
+            backend=_ReportedThenKilled(),
+            geoip_transport=httpx.MockTransport(
+                lambda r: httpx.Response(200, json={"ip": "1.2.3.4", "timezone": "America/New_York"})
+            ),
+            hub_transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"ok": True})),
+        )
+
+
+def test_signal_guard_noop_in_worker_thread() -> None:
+    import threading
+
+    from gemdelegate.runner import _signal_guard
+
+    errors: list[BaseException] = []
+
+    def _worker() -> None:
+        try:
+            with _signal_guard():
+                pass
+        except BaseException as exc:
+            errors.append(exc)
+
+    t = threading.Thread(target=_worker)
+    t.start()
+    t.join()
+    assert errors == []

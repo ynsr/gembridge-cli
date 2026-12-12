@@ -32,7 +32,7 @@ from .cli_task import task_app
 from .config import ApprovalMode, Config, load_config
 from .doctor import run_doctor
 from .dom_inspect import render_text
-from .errors import EXIT_ACCEPTANCE_FAILED, EXIT_COMPLETED_UNREPORTED, EXIT_ERROR, GemdelegateError
+from .errors import EXIT_ACCEPTANCE_FAILED, EXIT_COMPLETED_UNREPORTED, EXIT_ERROR, GemdelegateError, SignalTerminated
 from .inspect_runner import execute_inspect
 from .login import run_login
 from .mcp_stdio import run_stdio_server
@@ -521,6 +521,8 @@ def main() -> None:
         _fail(exc)
     except KeyboardInterrupt:
         raise SystemExit(130) from None
+    except SignalTerminated as exc:
+        raise SystemExit(exc.exit_code) from None
     except Exception as exc:
         if os.environ.get("GEMDELEGATE_VERBOSE"):
             import traceback
