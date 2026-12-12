@@ -32,7 +32,15 @@ from .cli_task import task_app
 from .config import ApprovalMode, Config, load_config
 from .doctor import run_doctor
 from .dom_inspect import render_text
-from .errors import EXIT_ACCEPTANCE_FAILED, EXIT_COMPLETED_UNREPORTED, EXIT_ERROR, GemdelegateError, SignalTerminated
+from .errors import (
+    EXIT_ACCEPTANCE_FAILED,
+    EXIT_COMPLETED_UNREPORTED,
+    EXIT_ERROR,
+    EXIT_TASK_BLOCKED,
+    EXIT_TASK_FAILED,
+    GemdelegateError,
+    SignalTerminated,
+)
 from .inspect_runner import execute_inspect
 from .login import run_login
 from .mcp_stdio import run_stdio_server
@@ -77,7 +85,7 @@ app = typer.Typer(
         "CLI bridge to Gemini Web via standalone Chrome/Chromium/Brave + loopback CDP.\n\n"
         "Exit codes: 0 success, 1 error, 2 usage/config, 3 network/proxy, 4 partial, "
         "5 needs_human, 6 rate_limited, 7 completed_unreported, 8 acceptance_failed, "
-        "13 gate_mismatch."
+        "9 task_blocked, 10 task_failed, 13 gate_mismatch."
     ),
 )
 app.add_typer(profile_app, name="profile")
@@ -192,6 +200,10 @@ def ask_cmd(
         typer.Option("--acceptance-timeout", help="Timeout per acceptance command in seconds"),
     ] = None,
     stream: Annotated[bool, typer.Option("--stream", help="Stream response deltas")] = False,
+    strict_outcome: Annotated[
+        bool,
+        typer.Option("--strict-outcome", help="Exit non-zero when MCP report outcome is blocked (9) or failed (10)"),
+    ] = False,
     dump_dom: Annotated[
         Path | None,
         typer.Option("--dump-dom", help="On UI_SELECTOR_FAILED, write sanitized DOM HTML to this directory"),
@@ -256,6 +268,10 @@ def ask_cmd(
         raise typer.Exit(code=EXIT_COMPLETED_UNREPORTED)
     if result.status == "acceptance_failed":
         raise typer.Exit(code=EXIT_ACCEPTANCE_FAILED)
+    if strict_outcome and result.outcome == "blocked":
+        raise typer.Exit(code=EXIT_TASK_BLOCKED)
+    if strict_outcome and result.outcome == "failed":
+        raise typer.Exit(code=EXIT_TASK_FAILED)
 
 
 @app.command("login")
