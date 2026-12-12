@@ -7,10 +7,10 @@ from unittest.mock import MagicMock
 import pytest
 from typer.testing import CliRunner
 
-from gembridge import cli
-from gembridge.config import Config, ProfileConfig, save_config
-from gembridge.errors import GembridgeError
-from gembridge.timezone import TimezoneResult
+from gemdelegate import cli
+from gemdelegate.config import Config, ProfileConfig, save_config
+from gemdelegate.errors import GemdelegateError
+from gemdelegate.timezone import TimezoneResult
 
 runner = CliRunner()
 
@@ -19,38 +19,38 @@ def test_want_json_error_variants(monkeypatch: pytest.MonkeyPatch) -> None:
     fake_stderr = MagicMock()
     fake_stderr.isatty.return_value = True
     monkeypatch.setattr(cli.sys, "stderr", fake_stderr)
-    monkeypatch.delenv("GEMBRIDGE_OUTPUT", raising=False)
+    monkeypatch.delenv("GEMDELEGATE_OUTPUT", raising=False)
 
-    monkeypatch.setattr(cli.sys, "argv", ["gembridge", "status"])
+    monkeypatch.setattr(cli.sys, "argv", ["gemdelegate", "status"])
     assert cli._want_json_error() is False
 
-    monkeypatch.setattr(cli.sys, "argv", ["gembridge", "status", "--json"])
+    monkeypatch.setattr(cli.sys, "argv", ["gemdelegate", "status", "--json"])
     assert cli._want_json_error() is True
 
-    monkeypatch.setattr(cli.sys, "argv", ["gembridge", "status", "-o", "json"])
+    monkeypatch.setattr(cli.sys, "argv", ["gemdelegate", "status", "-o", "json"])
     assert cli._want_json_error() is True
 
-    monkeypatch.setattr(cli.sys, "argv", ["gembridge", "status", "--output=json"])
+    monkeypatch.setattr(cli.sys, "argv", ["gemdelegate", "status", "--output=json"])
     assert cli._want_json_error() is True
 
-    monkeypatch.setattr(cli.sys, "argv", ["gembridge", "status"])
-    monkeypatch.setenv("GEMBRIDGE_OUTPUT", "json")
+    monkeypatch.setattr(cli.sys, "argv", ["gemdelegate", "status"])
+    monkeypatch.setenv("GEMDELEGATE_OUTPUT", "json")
     assert cli._want_json_error() is True
 
 
 def test_main_handles_errors(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.setattr(cli, "_want_json_error", lambda: True)
-    monkeypatch.delenv("GEMBRIDGE_QUIET", raising=False)
+    monkeypatch.delenv("GEMDELEGATE_QUIET", raising=False)
 
-    def raise_gembridge(*_args: object, **_kwargs: object) -> None:
-        raise GembridgeError("PROXY_DOWN", "proxy unreachable", "start proxy", exit_code=3)
+    def raise_gemdelegate(*_args: object, **_kwargs: object) -> None:
+        raise GemdelegateError("PROXY_UNREACHABLE", "proxy unreachable", "start proxy")
 
-    monkeypatch.setattr(cli, "app", raise_gembridge)
+    monkeypatch.setattr(cli, "app", raise_gemdelegate)
     with pytest.raises(SystemExit) as exc:
         cli.main()
     assert exc.value.code == 3
     err_payload = json.loads(capsys.readouterr().err)
-    assert err_payload["error"]["code"] == "PROXY_DOWN"
+    assert err_payload["error"]["code"] == "PROXY_UNREACHABLE"
 
     def raise_usage(*_args: object, **_kwargs: object) -> None:
         raise cli.UsageError("bad flag")
@@ -102,10 +102,10 @@ def test_login_cmd_json_and_text(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     )
     monkeypatch.setattr(cli, "run_login", lambda *_a, **_kw: None)
 
-    res_json = runner.invoke(cli.app, ["login", "--profile", "work", "--json"])
+    res_json = runner.invoke(cli.app, ["login", "--profile", "work", "--expected-email", "side@example.com", "--json"])
     assert res_json.exit_code == 0
     assert json.loads(res_json.stdout)["authenticated"] is True
 
-    res_text = runner.invoke(cli.app, ["login", "--profile", "work"])
+    res_text = runner.invoke(cli.app, ["login", "--profile", "work", "--expected-email", "side@example.com"])
     assert res_text.exit_code == 0
     assert "Authenticated profile 'work'" in res_text.stdout

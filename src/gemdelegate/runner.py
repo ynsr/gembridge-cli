@@ -1,0 +1,526 @@
+"""runner.py: end-to-end ask and status orchestration."""
+
+from __future__ import annotations
+
+import asyncio
+import datetime
+import math
+import os
+import sys
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import NamedTuple, TextIO
+
+import httpx
+
+from .acceptance import build_acceptance_retry_prompt, run_acceptance_commands
+from .approvals import ApprovalTracker
+from .backend import AskResponse, GeminiBackend, PlaywrightBackend
+from .config import ApprovalMode, Config, ProfileConfig, TaskDelivery, TypingMode
+from .errors import GemdelegateError
+from .locking import active_slot_count
+from .model_match import DEFAULT_FALLBACK_MODEL, DEFAULT_FREE_MODEL, excerpt_text
+from .pacing import enforce_pacing
+from .pool import AcquiredProfile, resolve_and_acquire_profile, resolve_profile_for_status
+from .prompt import prepare_prompt
+from .proxy import redact_proxy_url, resolve_proxy_url, verify_proxy_running
+from .safety import HALT_ERROR_CODES, halt_profile
+from .session import ChatSession, is_continuable_chat_url, load_session, save_session
+from .task_queue import (
+    TaskRecord,
+    TaskReport,
+    build_inline_prompt,
+    build_wakeup_prompt,
+    check_gembridge_health,
+    enqueue_task,
+    read_task_report,
+)
+from .timezone import resolve_expected_country, resolve_expected_timezone, verify_timezone
+
+
+class AskResult(NamedTuple):
+    response: str
+    model: str | None
+    profile: str
+    profile_type: str
+    chat_url: str
+    repo_path: str | None
+    elapsed_ms: int
+    completed_at: str
+    status: str = "ok"
+    outcome: str = "completed"
+    task_id: str | None = None
+    summary: str = ""
+    changed_files: tuple[str, ...] = ()
+    commands_run: tuple[str, ...] = ()
+    untrusted: bool = True
+    reply_excerpt: str = ""
+    acceptance_passed: bool | None = None
+    acceptance_attempts: int = 0
+
+
+class StatusResult(NamedTuple):
+    profile: str
+    profile_type: str
+    proxy_url: str
+    timezone: str
+    detected_timezone: str
+    authenticated: bool
+    active_slots: int
+    max_concurrency: int
+
+
+def resolve_model(
+    cli_model: str | None,
+    profile: ProfileConfig,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    environ = env if env is not None else os.environ
+    for item in (cli_model, environ.get("GEMDELEGATE_MODEL"), profile.default_model):
+        if item and item.strip():
+            return item.strip()
+    return DEFAULT_FREE_MODEL if profile.type == "free" else DEFAULT_FALLBACK_MODEL
+
+
+def _utc_iso() -> str:
+    return datetime.datetime.now(datetime.UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+@dataclass(frozen=True)
+class _TurnContext:
+    cfg: Config
+    be: GeminiBackend
+    acquired: AcquiredProfile
+    proxy_url: str
+    active_tz: str
+    model: str | None
+    timeout_s: float | None
+    use_headed: bool
+    tracker: ApprovalTracker
+    use_mcp: bool
+    task_delivery: TaskDelivery
+    no_nudge: bool
+    repo_path: str | None
+    dump_dom: Path | None
+    on_delta: Callable[[str], None] | None
+    t0: float
+
+
+def _run_turn(
+    ctx: _TurnContext,
+    *,
+    raw_prompt: str,
+    dom_prompt: str,
+    turn_chat_url: str | None,
+    fallback_chat_url: str = "",
+    is_continuation: bool = False,
+    include_mention: bool = True,
+    warn_workspace: bool = False,
+) -> AskResult:
+    """Execute one Gemini turn (MCP task enqueue/poll/nudge or DOM fallback) with halt & partial-stream handling."""
+    emitted_any = False
+
+    def _delta_wrapper(chunk: str) -> None:
+        nonlocal emitted_any
+        if chunk:
+            emitted_any = True
+            assert ctx.on_delta is not None
+            ctx.on_delta(chunk)
+
+    delta_cb: Callable[[str], None] | None = _delta_wrapper if ctx.on_delta is not None else None
+    task: TaskRecord | None = None
+    reported: TaskReport | None = None
+    prompt_to_send = dom_prompt
+    on_poll_cb: Callable[[], AskResponse | None] | None = None
+    nudge_prompt: str | None = None
+    nudge_wait_s = 0.0
+
+    if ctx.use_mcp:
+        is_pull = ctx.task_delivery == "pull"
+        repo_p = Path(ctx.repo_path) if ctx.repo_path else None
+        task = enqueue_task(
+            raw_prompt,
+            repo_path=repo_p,
+            workspace_roots=ctx.cfg.mcp.workspace_roots,
+            ttl_s=ctx.cfg.mcp.task_ttl_s,
+            max_prompt_bytes=ctx.cfg.mcp.max_prompt_bytes if is_pull else None,
+        )
+        if warn_workspace and repo_p is not None and not task.workspace_matched:
+            print(
+                f"warning: repo path {repo_p} is outside configured mcp.workspace_roots",
+                file=sys.stderr,
+            )
+        if is_pull:
+            prompt_to_send = build_wakeup_prompt(
+                task.task_id, ctx.cfg.mcp.app_mention, include_mention=include_mention
+            )
+        else:
+            prompt_to_send = build_inline_prompt(
+                raw_prompt,
+                task.task_id,
+                workspace_hint=task.workspace_hint,
+                app_mention=ctx.cfg.mcp.app_mention,
+                include_mention=include_mention,
+            )
+        if ctx.cfg.mcp.nudge_enabled and not ctx.no_nudge:
+            mention = ctx.cfg.mcp.app_mention.strip() or "@Gembridge"
+            nudge_prompt = (
+                f"Please call {mention} gmd__report_task_done for task_id '{task.task_id}' "
+                "now with your outcome and summary."
+            )
+            nudge_wait_s = ctx.cfg.mcp.nudge_wait_s
+
+        def _poll_task() -> AskResponse | None:
+            nonlocal reported
+            assert task is not None
+            rep = read_task_report(task.task_id)
+            if rep is not None:
+                reported = rep
+                return AskResponse(response=rep.summary, model=ctx.model, chat_url=turn_chat_url or "")
+            return None
+
+        on_poll_cb = _poll_task
+
+    enforce_pacing(ctx.acquired.name, ctx.model, ctx.cfg.pacing, reserve=True)
+    try:
+        ans = asyncio.run(
+            ctx.be.ask(
+                prompt=prompt_to_send,
+                profile_dir=ctx.acquired.profile_dir,
+                proxy_url=ctx.proxy_url,
+                timezone=ctx.active_tz,
+                model=ctx.model,
+                chat_url=turn_chat_url,
+                timeout_s=ctx.timeout_s if ctx.timeout_s is not None else float(ctx.cfg.limits.timeout_s),
+                poll_interval_ms=ctx.cfg.limits.poll_interval_ms,
+                settle_ms=ctx.cfg.limits.settle_ms,
+                headed=ctx.use_headed,
+                max_concurrency=ctx.acquired.profile.max_concurrency,
+                browser_binary=ctx.acquired.profile.browser_binary,
+                extra_args=ctx.acquired.profile.extra_args,
+                password_store=ctx.acquired.profile.password_store,
+                forbidden_emails_sha256=ctx.cfg.forbidden_emails_sha256,
+                webrtc_js_patch=ctx.cfg.browser.webrtc_js_patch,
+                keep_alive=ctx.cfg.browser.keep_alive,
+                approval_tracker=ctx.tracker,
+                profile_name=ctx.acquired.name,
+                task_id=task.task_id if task is not None else None,
+                on_delta=delta_cb,
+                on_poll=on_poll_cb,
+                nudge_prompt=nudge_prompt,
+                nudge_wait_s=nudge_wait_s,
+                is_continuation=is_continuation,
+                **({"dump_dom_dir": ctx.dump_dom} if ctx.dump_dom is not None else {}),
+            )
+        )
+    except GemdelegateError as exc:
+        if exc.code in HALT_ERROR_CODES:
+            halt_profile(
+                ctx.acquired.profile_dir,
+                profile=ctx.acquired.name,
+                code=exc.code,
+                reason=exc.message,
+                close_browser=True,
+            )
+        if emitted_any:
+            raise GemdelegateError(
+                "PARTIAL_RESPONSE",
+                f"{exc.message} (partial stream emitted)",
+                exc.hint,
+            ) from exc
+        raise
+
+    elapsed_ms = int((time.monotonic() - ctx.t0) * 1000)
+    effective_url = ans.chat_url or fallback_chat_url
+    if is_continuable_chat_url(effective_url):
+        save_session(
+            ctx.acquired.name,
+            ctx.repo_path,
+            ChatSession(
+                chat_url=effective_url,
+                mentioned_app=(ctx.cfg.mcp.app_mention.strip() or "@Gembridge") if ctx.use_mcp else "",
+                task_mode=ctx.use_mcp,
+                model=ans.model or ctx.model,
+                updated_at=_utc_iso(),
+            ),
+        )
+    base = AskResult(
+        response=ans.response,
+        model=ans.model,
+        profile=ctx.acquired.name,
+        profile_type=ctx.acquired.profile.type,
+        chat_url=effective_url,
+        repo_path=ctx.repo_path,
+        elapsed_ms=elapsed_ms,
+        completed_at=_utc_iso(),
+        summary=ans.response,
+    )
+    if task is None:
+        return base
+    if reported is None:
+        reported = read_task_report(task.task_id)
+    if reported is None:
+        return base._replace(
+            status="completed_unreported",
+            task_id=task.task_id,
+            reply_excerpt=excerpt_text(ans.response),
+        )
+    return base._replace(
+        response=reported.summary,
+        outcome=reported.outcome,
+        task_id=task.task_id,
+        summary=reported.summary,
+        changed_files=tuple(reported.changed_files),
+        commands_run=tuple(reported.commands_run),
+    )
+
+
+def execute_ask(
+    cfg: Config,
+    *,
+    prompt_arg: str | None = None,
+    prompt_file: Path | None = None,
+    repo_path: Path | None = None,
+    no_prefix: bool = False,
+    no_input: bool = False,
+    profile_name: str | None = None,
+    cli_model: str | None = None,
+    chat_url: str | None = None,
+    continue_session: bool = False,
+    cli_proxy: str | None = None,
+    cli_timezone: str | None = None,
+    refresh_timezone: bool = False,
+    timeout_s: float | None = None,
+    headed: bool | None = None,
+    allow_dom_fallback: bool = False,
+    pull_task: bool = False,
+    approval_mode: ApprovalMode | None = None,
+    no_nudge: bool = False,
+    acceptance: list[str] | None = None,
+    acceptance_retries: int | None = None,
+    acceptance_timeout_s: float | None = None,
+    dump_dom: Path | None = None,
+    cwd: Path | None = None,
+    stdin: TextIO | None = None,
+    backend: GeminiBackend | None = None,
+    geoip_transport: httpx.BaseTransport | None = None,
+    hub_transport: httpx.BaseTransport | None = None,
+    on_start: Callable[[str | None, str, str, str | None], None] | None = None,
+    on_delta: Callable[[str], None] | None = None,
+) -> AskResult:
+    t0 = time.monotonic()
+    if continue_session and chat_url:
+        raise GemdelegateError(
+            "INVALID_INPUT",
+            "--continue and --chat-url are mutually exclusive",
+            "pass either --continue or --chat-url, not both",
+        )
+    if acceptance_timeout_s is not None and (math.isnan(acceptance_timeout_s) or acceptance_timeout_s <= 0):
+        raise GemdelegateError(
+            "INVALID_INPUT",
+            "acceptance_timeout_s must be > 0",
+            "pass a positive number of seconds to --acceptance-timeout",
+        )
+    prepared = prepare_prompt(
+        prompt_arg,
+        prompt_file=prompt_file,
+        repo_path=repo_path,
+        no_prefix=no_prefix,
+        no_input=no_input,
+        stdin=stdin,
+        cwd=cwd,
+    )
+    use_mcp = cfg.mcp.enabled and not no_prefix
+    if use_mcp:
+        hub_ok, hub_detail = check_gembridge_health(cfg.mcp.gembridge_health_url, transport=hub_transport)
+        if not hub_ok:
+            if allow_dom_fallback:
+                print(
+                    f"warning: GemBridge MCP hub unavailable ({hub_detail}); falling back to direct DOM mode",
+                    file=sys.stderr,
+                )
+                use_mcp = False
+            else:
+                raise GemdelegateError(
+                    "MCP_UNAVAILABLE",
+                    f"GemBridge MCP hub unavailable: {hub_detail}",
+                    "start GemBridge or pass --allow-dom-fallback",
+                )
+
+    acquired = resolve_and_acquire_profile(cfg, profile_name=profile_name)
+    be: GeminiBackend | None = None
+    try:
+        proxy_url = resolve_proxy_url(cli_proxy, acquired.profile, cfg)
+        verify_proxy_running(proxy_url, timeout_s=cfg.proxy.connect_timeout_s)
+        expected_tz = resolve_expected_timezone(cli_timezone, acquired.profile, cfg)
+        expected_country = resolve_expected_country(acquired.profile, cfg)
+        tz_res = verify_timezone(
+            proxy_url,
+            expected_tz,
+            cfg,
+            expected_country=expected_country,
+            refresh=refresh_timezone,
+            transport=geoip_transport,
+        )
+        use_headed = cfg.browser.headed_default if headed is None else headed
+        model = resolve_model(cli_model, acquired.profile)
+        if on_start is not None:
+            on_start(model, acquired.name, acquired.profile.type, prepared.repo_path)
+
+        effective_chat_url = chat_url
+        is_continuation = False
+        include_mention = True
+
+        if continue_session:
+            saved = load_session(acquired.name, prepared.repo_path)
+            if saved is None:
+                raise GemdelegateError(
+                    "INVALID_INPUT",
+                    f"no saved chat session found for profile '{acquired.name}'",
+                    "run without --continue first to create a saved chat session",
+                )
+            effective_chat_url = saved.chat_url
+            is_continuation = True
+            expected_mention = cfg.mcp.app_mention.strip() or "@Gembridge"
+            if saved.mentioned_app and saved.mentioned_app.strip().lower() == expected_mention.lower():
+                include_mention = False
+
+        effective_typing_mode: TypingMode = "insert" if use_mcp else cfg.limits.typing_mode
+        be = backend or PlaywrightBackend(
+            cfg.selectors,
+            pace_after_click_s=cfg.limits.pace_after_click_s,
+            typing_mode=effective_typing_mode,
+            type_delay_ms=cfg.limits.type_delay_ms,
+        )
+        effective_delivery: TaskDelivery = "pull" if pull_task else cfg.mcp.task_delivery
+        tracker = ApprovalTracker(cfg.approvals, cli_override=approval_mode)
+        turn_ctx = _TurnContext(
+            cfg=cfg,
+            be=be,
+            acquired=acquired,
+            proxy_url=proxy_url,
+            active_tz=tz_res.active_tz,
+            model=model,
+            timeout_s=timeout_s,
+            use_headed=use_headed,
+            tracker=tracker,
+            use_mcp=use_mcp,
+            task_delivery=effective_delivery,
+            no_nudge=no_nudge,
+            repo_path=prepared.repo_path,
+            dump_dom=dump_dom,
+            on_delta=on_delta,
+            t0=t0,
+        )
+        result = _run_turn(
+            turn_ctx,
+            raw_prompt=prepared.raw_prompt,
+            dom_prompt=prepared.final_prompt,
+            turn_chat_url=effective_chat_url,
+            is_continuation=is_continuation,
+            include_mention=include_mention,
+            warn_workspace=True,
+        )
+
+        if not acceptance or result.status != "ok":
+            return result
+
+        accept_cwd = Path(prepared.repo_path) if prepared.repo_path else (cwd or Path.cwd())
+        max_retries = cfg.mcp.acceptance_retries if acceptance_retries is None else max(0, acceptance_retries)
+        acc_timeout = cfg.mcp.acceptance_timeout_s if acceptance_timeout_s is None else acceptance_timeout_s
+        attempts = 0
+        while True:
+            attempts += 1
+            acc_res = run_acceptance_commands(acceptance, cwd=accept_cwd, timeout_s=acc_timeout)
+            if acc_res.passed:
+                return result._replace(
+                    elapsed_ms=int((time.monotonic() - t0) * 1000),
+                    completed_at=_utc_iso(),
+                    acceptance_passed=True,
+                    acceptance_attempts=attempts,
+                )
+            if attempts > max_retries:
+                return result._replace(
+                    elapsed_ms=int((time.monotonic() - t0) * 1000),
+                    completed_at=_utc_iso(),
+                    status="acceptance_failed",
+                    acceptance_passed=False,
+                    acceptance_attempts=attempts,
+                )
+            retry_prompt = build_acceptance_retry_prompt(
+                prepared.raw_prompt,
+                acc_res,
+                attempt=attempts,
+                max_attempts=max_retries,
+            )
+            result = _run_turn(
+                turn_ctx,
+                raw_prompt=retry_prompt,
+                dom_prompt=retry_prompt,
+                turn_chat_url=result.chat_url or effective_chat_url,
+                fallback_chat_url=result.chat_url,
+                is_continuation=True,
+                include_mention=False,
+            )
+            if result.status == "completed_unreported":
+                return result._replace(
+                    acceptance_passed=False,
+                    acceptance_attempts=attempts,
+                )
+    finally:
+        acquired.lease.release()
+        if be is not None and not cfg.browser.keep_alive:
+            be.shutdown_if_idle(acquired.profile_dir, acquired.profile.max_concurrency)
+
+
+def execute_status(
+    cfg: Config,
+    *,
+    profile_name: str | None = None,
+    cli_proxy: str | None = None,
+    cli_timezone: str | None = None,
+    refresh_timezone: bool = False,
+    backend: GeminiBackend | None = None,
+    geoip_transport: httpx.BaseTransport | None = None,
+) -> StatusResult:
+    name, prof, pdir = resolve_profile_for_status(cfg, profile_name=profile_name)
+    proxy_url = resolve_proxy_url(cli_proxy, prof, cfg)
+    verify_proxy_running(proxy_url, timeout_s=cfg.proxy.connect_timeout_s)
+    expected_tz = resolve_expected_timezone(cli_timezone, prof, cfg)
+    expected_country = resolve_expected_country(prof, cfg)
+    tz_res = verify_timezone(
+        proxy_url,
+        expected_tz,
+        cfg,
+        expected_country=expected_country,
+        refresh=refresh_timezone,
+        transport=geoip_transport,
+    )
+    be = backend or PlaywrightBackend(cfg.selectors)
+    auth = asyncio.run(
+        be.probe_auth(
+            profile_dir=pdir,
+            proxy_url=proxy_url,
+            timezone=tz_res.active_tz,
+            max_concurrency=prof.max_concurrency,
+            browser_binary=prof.browser_binary,
+            extra_args=prof.extra_args,
+            password_store=prof.password_store,
+            headed=cfg.browser.headed_default,
+            keep_alive=cfg.browser.keep_alive,
+            webrtc_js_patch=cfg.browser.webrtc_js_patch,
+        )
+    )
+    slots = active_slot_count(pdir, prof.max_concurrency)
+    return StatusResult(
+        profile=name,
+        profile_type=prof.type,
+        proxy_url=redact_proxy_url(proxy_url),
+        timezone=tz_res.active_tz,
+        detected_timezone=tz_res.detected_tz,
+        authenticated=auth,
+        active_slots=slots,
+        max_concurrency=prof.max_concurrency,
+    )

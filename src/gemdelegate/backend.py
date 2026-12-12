@@ -1,0 +1,810 @@
+"""backend.py: GeminiBackend ABC, PlaywrightBackend (CDP multi-tab + WebRTC/TZ hardening), and FakeBackend."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import re
+import sys
+import time
+from abc import ABC, abstractmethod
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, NamedTuple
+from urllib.parse import urlparse
+
+from .approvals import ApprovalTracker, handle_approval_card
+from .browser_cdp import BASE_LAUNCH_ARGS as BASE_LAUNCH_ARGS
+from .browser_cdp import build_chromium_args as build_chromium_args
+from .browser_cdp import close_profile_browser as _close_profile_browser
+from .browser_cdp import ensure_cdp_browser, launch_standalone_login, resolve_browser_binary, shutdown_idle_browser
+from .browser_cdp import patch_webrtc_preferences as patch_webrtc_preferences
+from .config import SelectorsConfig, TypingMode
+from .dom_extract import ensure_task_mode, read_new_response, snapshot_responses
+from .dom_inspect import IDENTITY_SELECTORS, dump_page_dom
+from .errors import GemdelegateError
+from .model_match import (
+    ReplyStability,
+    extract_picker_model_label,
+    match_model_candidate,
+    parse_model_candidates,
+)
+from .safety import read_identity_marker, verify_account_identity
+from .selectors import SelectorSet, build_selectors
+
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+GEMINI_APP_URL = "https://gemini.google.com/app"
+
+_CONSENT_TERMS_MARKERS: tuple[str, ...] = (
+    "terms of service",
+    "privacy policy",
+    "i agree",
+    "accept all",
+    "consent",
+)
+_PURCHASE_MARKERS: tuple[str, ...] = (
+    "checkout",
+    "payment method",
+    "credit card",
+    "billing address",
+    "complete purchase",
+    "confirm purchase",
+)
+
+
+@dataclass(frozen=True)
+class KnownDismissDialog:
+    name: str
+    required_markers: tuple[str, ...]
+    dismiss_button_text: str
+
+
+KNOWN_DISMISS_DIALOGS: tuple[KnownDismissDialog, ...] = (
+    KnownDismissDialog(
+        name="gemini_unlock_4_neon",
+        required_markers=("unlock 4 neon", "not now"),
+        dismiss_button_text="Not now",
+    ),
+)
+
+WEBRTC_DISABLE_INIT_SCRIPT = """
+(() => {
+  const blocked = function() {
+    throw new DOMException("WebRTC is disabled by gemdelegate", "NotSupportedError");
+  };
+  try {
+    Object.defineProperty(window, "RTCPeerConnection", { value: blocked, writable: false });
+    Object.defineProperty(window, "webkitRTCPeerConnection", { value: blocked, writable: false });
+  } catch (_) {}
+})();
+"""
+
+
+class StreamChunk(NamedTuple):
+    delta: str
+    full_text: str
+
+
+class AskResponse(NamedTuple):
+    response: str
+    model: str | None
+    chat_url: str
+
+
+class GeminiBackend(ABC):
+    @abstractmethod
+    async def ask(
+        self, *, prompt: str, profile_dir: Path, proxy_url: str, timezone: str, model: str | None,
+        chat_url: str | None, timeout_s: float, poll_interval_ms: int, settle_ms: int, headed: bool,
+        max_concurrency: int, browser_binary: str = "", extra_args: list[str] | None = None,
+        password_store: str = "auto", forbidden_emails_sha256: list[str] | None = None,
+        webrtc_js_patch: bool = False, keep_alive: bool = True,
+        approval_tracker: ApprovalTracker | None = None, profile_name: str = "", task_id: str | None = None,
+        on_delta: Callable[[str], None] | None = None, on_poll: Callable[[], AskResponse | None] | None = None,
+        dump_dom_dir: Path | None = None,
+        nudge_prompt: str | None = None, nudge_wait_s: float = 0.0,
+        is_continuation: bool = False,
+    ) -> AskResponse: ...
+
+    @abstractmethod
+    async def probe_auth(
+        self, *, profile_dir: Path, proxy_url: str, timezone: str, max_concurrency: int,
+        browser_binary: str = "", extra_args: list[str] | None = None,
+        password_store: str = "basic", headed: bool = True, keep_alive: bool = True,
+        webrtc_js_patch: bool = False,
+    ) -> bool: ...
+
+    last_page_lang: str | None = None
+
+    @abstractmethod
+    async def headed_login(
+        self, *, profile_dir: Path, proxy_url: str, timezone: str, timeout_s: float,
+        browser_binary: str = "", extra_args: list[str] | None = None,
+        password_store: str = "basic",
+    ) -> None: ...
+
+    @abstractmethod
+    def close_profile_browser(self, profile_dir: Path) -> None: ...
+
+    @abstractmethod
+    def shutdown_if_idle(self, profile_dir: Path, max_concurrency: int) -> None: ...
+
+
+class FakeBackend(GeminiBackend):
+    """Offline deterministic backend for unit and integration tests."""
+
+    def __init__(
+        self, *, chunks: list[str] | None = None, chat_url: str = "https://gemini.google.com/app/fake123",
+        authenticated: bool = True, fail_after_chunks: GemdelegateError | None = None,
+        fail_before_stream: GemdelegateError | None = None, on_ask: Callable[[str], None] | None = None,
+        page_lang: str | None = None,
+    ) -> None:
+        self.chunks = chunks if chunks is not None else ["Test response."]
+        self.chat_url, self.authenticated = chat_url, authenticated
+        self.fail_after_chunks, self.fail_before_stream = fail_after_chunks, fail_before_stream
+        self.on_ask = on_ask
+        self.page_lang = page_lang
+        self.last_page_lang: str | None = None
+        self.closed_browser_calls = self.shutdown_idle_calls = 0
+        self.calls: list[dict[str, Any]] = []
+
+    async def ask(
+        self, *, prompt: str, profile_dir: Path, proxy_url: str, timezone: str, model: str | None,
+        chat_url: str | None, timeout_s: float, poll_interval_ms: int, settle_ms: int, headed: bool,
+        max_concurrency: int, browser_binary: str = "", extra_args: list[str] | None = None,
+        password_store: str = "auto", forbidden_emails_sha256: list[str] | None = None,
+        webrtc_js_patch: bool = False, keep_alive: bool = True,
+        approval_tracker: ApprovalTracker | None = None, profile_name: str = "", task_id: str | None = None,
+        on_delta: Callable[[str], None] | None = None, on_poll: Callable[[], AskResponse | None] | None = None,
+        dump_dom_dir: Path | None = None,
+        nudge_prompt: str | None = None, nudge_wait_s: float = 0.0,
+        is_continuation: bool = False,
+    ) -> AskResponse:
+        self.calls.append({
+            "prompt": prompt, "model": model, "chat_url": chat_url, "proxy_url": proxy_url, "timezone": timezone,
+            "headed": headed, "webrtc_js_patch": webrtc_js_patch, "keep_alive": keep_alive,
+            "approval_tracker": approval_tracker, "profile_name": profile_name, "task_id": task_id,
+            "nudge_prompt": nudge_prompt, "nudge_wait_s": nudge_wait_s, "is_continuation": is_continuation,
+        })
+        if self.fail_before_stream is not None:
+            raise self.fail_before_stream
+        if not self.authenticated:
+            raise GemdelegateError("LOGIN_REQUIRED", "session is not authenticated", "run `gemdelegate login`")
+        if self.on_ask is not None:
+            self.on_ask(prompt)
+        if on_poll is not None:
+            if (early := on_poll()) is not None:
+                c_url = early.chat_url or chat_url or self.chat_url
+                return AskResponse(response=early.response, model=early.model or model, chat_url=c_url)
+        full: list[str] = []
+        for chunk in self.chunks:
+            full.append(chunk)
+            if on_delta is not None:
+                on_delta(chunk)
+        if self.fail_after_chunks is not None:
+            raise self.fail_after_chunks
+        return AskResponse(response="".join(full), model=model, chat_url=chat_url or self.chat_url)
+
+    async def probe_auth(
+        self, *, profile_dir: Path, proxy_url: str, timezone: str, max_concurrency: int,
+        browser_binary: str = "", extra_args: list[str] | None = None,
+        password_store: str = "basic", headed: bool = True, keep_alive: bool = True,
+        webrtc_js_patch: bool = False,
+    ) -> bool:
+        self.last_page_lang = self.page_lang
+        return self.authenticated
+
+    async def headed_login(
+        self, *, profile_dir: Path, proxy_url: str, timezone: str, timeout_s: float,
+        browser_binary: str = "", extra_args: list[str] | None = None,
+        password_store: str = "basic",
+    ) -> None:
+        return None
+
+    def close_profile_browser(self, profile_dir: Path) -> None:
+        self.closed_browser_calls += 1
+
+    def shutdown_if_idle(self, profile_dir: Path, max_concurrency: int) -> None:
+        self.shutdown_idle_calls += 1
+
+
+class PlaywrightBackend(GeminiBackend):
+    """Real Playwright Chromium backend with CDP multi-tab sharing and hardening."""
+
+    def __init__(
+        self,
+        selector_overrides: SelectorsConfig | None = None,
+        *,
+        pace_after_click_s: float = 0.0,
+        typing_mode: TypingMode = "insert",
+        type_delay_ms: int = 45,
+        sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        self.selectors: SelectorSet = build_selectors(selector_overrides)
+        self.pace_after_click_s = max(0.0, float(pace_after_click_s))
+        self.typing_mode: TypingMode = typing_mode
+        self.type_delay_ms = max(0, int(type_delay_ms))
+        self._sleep_fn = sleep_fn
+
+    async def _wait_actionable(self, loc: Any, timeout_ms: int = 3000) -> None:
+        if hasattr(loc, "wait_for"):
+            with contextlib.suppress(Exception):
+                await loc.wait_for(state="visible", timeout=timeout_ms)
+        if hasattr(loc, "is_enabled"):
+            deadline = time.monotonic() + max(timeout_ms, 0) / 1000.0
+            while time.monotonic() < deadline:
+                with contextlib.suppress(Exception):
+                    if await loc.is_enabled():
+                        return
+                await asyncio.sleep(0.05)
+
+    async def _pace_after_click(self) -> None:
+        if self.pace_after_click_s > 0:
+            await self._sleep_fn(self.pace_after_click_s)
+
+    async def _click_and_pace(self, loc: Any) -> None:
+        await self._wait_actionable(loc)
+        await loc.click()
+        await self._pace_after_click()
+
+    async def _input_prompt(self, page: Any, composer: Any, text: str) -> None:
+        if self.typing_mode == "typed" and self.type_delay_ms > 0 and hasattr(composer, "press_sequentially"):
+            lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+            for idx, line in enumerate(lines):
+                if line:
+                    await composer.press_sequentially(line, delay=self.type_delay_ms)
+                if idx < len(lines) - 1:
+                    await composer.press("Shift+Enter")
+            return
+        if hasattr(page, "keyboard") and hasattr(page.keyboard, "insert_text"):
+            await page.keyboard.insert_text(text)
+            return
+        await composer.fill(text)
+
+    def close_profile_browser(self, profile_dir: Path) -> None:
+        _close_profile_browser(profile_dir)
+
+    def shutdown_if_idle(self, profile_dir: Path, max_concurrency: int) -> None:
+        shutdown_idle_browser(profile_dir, max_concurrency)
+
+    async def _first_visible(self, page: Any, selectors: tuple[str, ...], timeout_ms: int = 3000) -> Any | None:
+        if not selectors:
+            return None
+        deadline = time.monotonic() + max(timeout_ms, 0) / 1000.0
+        probe_ms = min(150, max(50, timeout_ms // max(len(selectors), 1)))
+        while True:
+            for sel in selectors:
+                remaining_ms = max(50, int((deadline - time.monotonic()) * 1000))
+                loc = page.locator(sel).first
+                with contextlib.suppress(Exception):
+                    await loc.wait_for(state="visible", timeout=min(probe_ms, remaining_ms))
+                    return loc
+                if time.monotonic() >= deadline:
+                    return None
+            if time.monotonic() >= deadline:
+                return None
+
+    async def _any_visible_now(self, page: Any, selectors: tuple[str, ...]) -> bool:
+        for sel in selectors:
+            with contextlib.suppress(Exception):
+                if await page.locator(sel).first.is_visible():
+                    return True
+        return False
+
+    async def _acquire_page(
+        self, browser: Any, timezone: str, *, webrtc_js_patch: bool = False, reuse_tab: bool = True
+    ) -> tuple[Any, bool]:
+        ctx = browser.contexts[0] if browser.contexts else await browser.new_context()
+        page: Any = None
+        created_new = False
+        if reuse_tab:
+            pages = [p for p in getattr(ctx, "pages", []) if not (hasattr(p, "is_closed") and p.is_closed())]
+            page = next((p for p in pages if str(getattr(p, "url", "")).startswith("https://gemini.google.com/")), None)
+            if page is None:
+                page = next((p for p in pages if str(getattr(p, "url", "")).startswith("about:blank")), None)
+        if page is None:
+            page = await ctx.new_page()
+            created_new = True
+        if webrtc_js_patch and not getattr(page, "_gmd_webrtc_patched", False):
+            await page.add_init_script(WEBRTC_DISABLE_INIT_SCRIPT)
+            with contextlib.suppress(Exception):
+                page._gmd_webrtc_patched = True
+        if getattr(page, "_gmd_tz_override", None) != timezone:
+            cdp = await ctx.new_cdp_session(page)
+            try:
+                await cdp.send("Emulation.setTimezoneOverride", {"timezoneId": timezone})
+            finally:
+                with contextlib.suppress(Exception):
+                    await cdp.detach()
+            with contextlib.suppress(Exception):
+                page._gmd_tz_override = timezone
+        return page, created_new
+
+    @staticmethod
+    def _redact_url(raw_url: str) -> str:
+        parsed = urlparse(raw_url)
+        if parsed.scheme and parsed.netloc:
+            return f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+        return parsed.path or raw_url
+
+    async def _check_page_state(self, page: Any, http_statuses: list[tuple[str, int]] | None = None) -> None:
+        # 1. Language-independent HTTP response status checks (429 / 403)
+        for resp_url, status in list(http_statuses or ()):
+            if status == 429:
+                safe_resp_url = self._redact_url(resp_url)
+                raise GemdelegateError("RATE_LIMITED", f"Gemini returned HTTP 429 ({safe_resp_url})",
+                    "wait for rate limit cooldown; do not switch profiles to bypass limits")
+            if status == 403 and "gemini.google.com" in resp_url:
+                safe_resp_url = self._redact_url(resp_url)
+                raise GemdelegateError("VERIFICATION_REQUIRED", f"Gemini returned HTTP 403 ({safe_resp_url})",
+                    "inspect the profile in a headed browser and run `gmd profile resume <name>`")
+
+        # 2. Language-independent URL redirect checks
+        url = str(getattr(page, "url", "") or "")
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        path = (parsed.path or "").lower()
+        safe_url = self._redact_url(url)
+        if host == "accounts.google.com" or host.endswith(".accounts.google.com"):
+            raise GemdelegateError(
+                "LOGIN_REQUIRED", f"redirected to Google sign-in ({safe_url})", "run `gmd login --profile <name>`"
+            )
+        if "/sorry/" in path or path == "/sorry":
+            raise GemdelegateError(
+                "VERIFICATION_REQUIRED", f"redirected to Google unusual-traffic/CAPTCHA page ({safe_url})",
+                "resolve manually in a headed browser, then run `gmd profile resume <name>`",
+            )
+
+        # 3. Language-independent html[lang] check (warn if non-English)
+        with contextlib.suppress(Exception):
+            lang = await page.locator("html").first.get_attribute("lang")
+            if lang and not str(lang).lower().startswith("en"):
+                print(
+                    f"warning: Gemini UI language is {lang!r} (non-English); text selectors may be unreliable",
+                    file=sys.stderr,
+                )
+
+        # 4. DOM stop-condition indicators
+        if await self._first_visible(page, self.selectors.verification_indicator, timeout_ms=500) is not None:
+            raise GemdelegateError(
+                "VERIFICATION_REQUIRED", "Gemini requested human verification",
+                "resolve manually in a headed browser, then run `gmd profile resume <name>`",
+            )
+        if await self._first_visible(page, self.selectors.sign_in_indicator, timeout_ms=500) is not None:
+            raise GemdelegateError(
+                "LOGIN_REQUIRED", "Gemini session is not logged in", "run `gmd login --profile <name>`"
+            )
+
+    async def _extract_account_emails(self, page: Any) -> list[str]:
+        """Extract signed-in Google account email(s) using language-independent DOM signals."""
+        found: set[str] = set()
+        for sel in IDENTITY_SELECTORS:
+            with contextlib.suppress(Exception):
+                loc = page.locator(sel)
+                count = await loc.count()
+                for i in range(min(count, 10)):
+                    el = loc.nth(i)
+                    for attr in ("data-email", "aria-label", "title"):
+                        val = await el.get_attribute(attr)
+                        if val:
+                            for match in _EMAIL_RE.findall(str(val)):
+                                found.add(match.lower())
+        return sorted(found)
+
+    async def _verify_page_identity(
+        self, page: Any, profile_dir: Path, forbidden_emails_sha256: list[str] | None = None
+    ) -> str:
+        observed = await self._extract_account_emails(page)
+        marker = read_identity_marker(profile_dir)
+        return verify_account_identity(observed, marker, forbidden_emails_sha256)
+
+    async def _is_option_enabled(self, item: Any) -> bool:
+        if not hasattr(item, "get_attribute"):
+            return True
+        with contextlib.suppress(Exception):
+            aria_disabled = await item.get_attribute("aria-disabled")
+            if isinstance(aria_disabled, str) and aria_disabled.strip().lower() == "true":
+                return False
+        with contextlib.suppress(Exception):
+            disabled = await item.get_attribute("disabled")
+            if disabled is not None and str(disabled).strip().lower() != "false":
+                return False
+        return True
+
+    async def _handle_known_or_unknown_dialogs(self, page: Any) -> bool:
+        """Dismiss only known fixtures; halt (NEEDS_HUMAN) without clicking on unknown/consent/purchase dialogs."""
+        dialog_selectors = ("mat-dialog-container", '[role="dialog"]')
+        for sel in dialog_selectors:
+            dialogs = page.locator(sel)
+            if not (hasattr(dialogs, "count") and hasattr(dialogs, "nth")):
+                continue
+            try:
+                count = await dialogs.count()
+            except Exception:
+                continue
+            for i in range(count):
+                dlg = dialogs.nth(i)
+                if not hasattr(dlg, "is_visible"):
+                    continue
+                with contextlib.suppress(Exception):
+                    if not await dlg.is_visible():
+                        continue
+                text = ""
+                with contextlib.suppress(Exception):
+                    text = str(await dlg.inner_text())
+                lower = " ".join(text.lower().split())
+                if not lower:
+                    continue
+                # Skip MCP approval cards — handled by approvals.py
+                if "let gemini use" in lower or ("always allow" in lower and "allow once" in lower):
+                    continue
+                if any(marker in lower for marker in _CONSENT_TERMS_MARKERS):
+                    raise GemdelegateError(
+                        "TOS_REQUIRED",
+                        f"consent or terms dialog detected; refusing to click: {text.strip()[:160]!r}",
+                        "inspect headed browser and run `gmd profile resume <name>`",
+                    )
+                if any(marker in lower for marker in _PURCHASE_MARKERS):
+                    raise GemdelegateError(
+                        "UNKNOWN_DIALOG",
+                        f"purchase or checkout dialog detected; refusing to click: {text.strip()[:160]!r}",
+                        "inspect headed browser and run `gmd profile resume <name>`",
+                    )
+                for fixture in KNOWN_DISMISS_DIALOGS:
+                    if not all(marker in lower for marker in fixture.required_markers):
+                        continue
+                    btns = dlg.locator("button")
+                    with contextlib.suppress(Exception):
+                        btn_count = await btns.count()
+                        for j in range(btn_count):
+                            btn = btns.nth(j)
+                            if hasattr(btn, "is_visible") and not await btn.is_visible():
+                                continue
+                            lbl = ""
+                            with contextlib.suppress(Exception):
+                                lbl = " ".join(str(await btn.inner_text()).split())
+                            if lbl.lower() == fixture.dismiss_button_text.lower():
+                                await self._click_and_pace(btn)
+                                return True
+                raise GemdelegateError(
+                    "UNKNOWN_DIALOG",
+                    f"unknown dialog detected; refusing to click: {text.strip()[:160]!r}",
+                    "inspect headed browser and run `gmd profile resume <name>`",
+                )
+        return False
+
+    async def _read_picker_label(self, btn: Any) -> str:
+        inner_text = ""
+        aria_label = ""
+        with contextlib.suppress(Exception):
+            inner_text = await btn.inner_text()
+        if hasattr(btn, "get_attribute"):
+            with contextlib.suppress(Exception):
+                aria_label = await btn.get_attribute("aria-label") or ""
+        return extract_picker_model_label(inner_text, aria_label)
+
+    async def _select_model(
+        self, page: Any, model: str, *, verify_timeout_s: float = 2.0, verify_poll_s: float = 0.05
+    ) -> None:
+        candidates = parse_model_candidates(model)
+        if not candidates:
+            return
+        btn = await self._first_visible(page, self.selectors.model_picker_button, timeout_ms=5000)
+        if btn is None:
+            raise GemdelegateError(
+                "GATE_MISMATCH", "could not locate Gemini model picker", "check selectors config"
+            )
+        current_label = await self._read_picker_label(btn)
+        if current_label and match_model_candidate([candidates[0]], [(current_label, True)]) is not None:
+            return
+        excluded_labels: set[str] = set()
+        for attempt in range(len(candidates)):
+            if attempt > 0:
+                btn = await self._first_visible(page, self.selectors.model_picker_button, timeout_ms=5000)
+                if btn is None:
+                    raise GemdelegateError(
+                        "GATE_MISMATCH", "could not locate Gemini model picker", "check selectors config"
+                    )
+            await self._click_and_pace(btn)
+            await self._first_visible(page, self.selectors.model_option, timeout_ms=3000)
+            collected: list[tuple[Any, str, str, bool]] = []
+            available: list[tuple[str, bool]] = []
+            for sel in self.selectors.model_option:
+                items = page.locator(sel)
+                for i in range(await items.count()):
+                    item = items.nth(i)
+                    if hasattr(item, "is_visible"):
+                        with contextlib.suppress(Exception):
+                            if not await item.is_visible():
+                                continue
+                    inner_text = ""
+                    with contextlib.suppress(Exception):
+                        inner_text = await item.inner_text()
+                    aria_label = ""
+                    if hasattr(item, "get_attribute"):
+                        with contextlib.suppress(Exception):
+                            aria_label = await item.get_attribute("aria-label") or ""
+                    full_label = " ".join(inner_text.split()) or " ".join(aria_label.split())
+                    short_label = extract_picker_model_label(inner_text, aria_label)
+                    if not full_label or full_label in excluded_labels:
+                        continue
+                    enabled = await self._is_option_enabled(item)
+                    collected.append((item, short_label, full_label, enabled))
+                    available.append((full_label, enabled))
+            matched_idx = match_model_candidate(candidates, available)
+            if matched_idx is None:
+                raise GemdelegateError(
+                    "GATE_MISMATCH",
+                    f"no selectable model matched {candidates!r} (available: {available})",
+                    "pass a valid --model/--web-model or omit to use Gemini's default",
+                )
+            chosen_item, chosen_short, chosen_full, _ = collected[matched_idx]
+            await self._click_and_pace(chosen_item)
+            deadline, label = time.monotonic() + max(verify_timeout_s, 0.0), ""
+            upgraded_gated = False
+            while True:
+                if await self._handle_known_or_unknown_dialogs(page):
+                    excluded_labels.add(chosen_full)
+                    upgraded_gated = True
+                    break
+                rem_ms = max(50, min(500, int((deadline - time.monotonic()) * 1000)))
+                verified = await self._first_visible(
+                    page, self.selectors.model_picker_button, timeout_ms=rem_ms
+                )
+                label = await self._read_picker_label(verified) if verified is not None else ""
+                if label and (
+                    match_model_candidate([chosen_short], [(label, True)]) is not None
+                    or (
+                        chosen_full != chosen_short
+                        and match_model_candidate([label], [(chosen_full, True)]) is not None
+                    )
+                ):
+                    return
+                if time.monotonic() >= deadline:
+                    break
+                await asyncio.sleep(verify_poll_s)
+            if upgraded_gated:
+                continue
+            raise GemdelegateError(
+                "GATE_MISMATCH",
+                f"model selection verification failed: expected {chosen_full!r}, picker shows {label!r}",
+                "pass a valid --model/--web-model or omit to use Gemini's default",
+            )
+        raise GemdelegateError(
+            "GATE_MISMATCH",
+            f"all matched models were upgrade-gated for {candidates!r} (excluded: {sorted(excluded_labels)})",
+            "pass a valid --model/--web-model or omit to use Gemini's default",
+        )
+
+    async def ask(
+        self, *, prompt: str, profile_dir: Path, proxy_url: str, timezone: str, model: str | None,
+        chat_url: str | None, timeout_s: float, poll_interval_ms: int, settle_ms: int, headed: bool,
+        max_concurrency: int, browser_binary: str = "", extra_args: list[str] | None = None,
+        password_store: str = "auto", forbidden_emails_sha256: list[str] | None = None,
+        webrtc_js_patch: bool = False, keep_alive: bool = True,
+        approval_tracker: ApprovalTracker | None = None, profile_name: str = "", task_id: str | None = None,
+        on_delta: Callable[[str], None] | None = None, on_poll: Callable[[], AskResponse | None] | None = None,
+        dump_dom_dir: Path | None = None,
+        nudge_prompt: str | None = None, nudge_wait_s: float = 0.0,
+        is_continuation: bool = False,
+    ) -> AskResponse:
+        from playwright.async_api import async_playwright
+
+        page = None
+        http_statuses: list[tuple[str, int]] = []
+        async with async_playwright() as p:
+            exe = resolve_browser_binary(browser_binary, p.chromium.executable_path)
+            meta = ensure_cdp_browser(
+                profile_dir, proxy_url=proxy_url, timezone=timezone, headed=headed,
+                browser_binary=exe, extra_args=extra_args,
+                max_concurrency=max_concurrency, password_store=password_store,
+            )
+            browser = await p.chromium.connect_over_cdp(meta.ws_url)
+            resp_handler: Callable[[Any], None] | None = None
+            reuse_tab = keep_alive and max_concurrency <= 1
+            try:
+                page, _ = await self._acquire_page(
+                    browser, timezone, webrtc_js_patch=webrtc_js_patch, reuse_tab=reuse_tab
+                )
+                if hasattr(page, "on"):
+                    def _on_response(resp: Any) -> None:
+                        status = getattr(resp, "status", 0)
+                        if status in (403, 429):
+                            http_statuses.append((str(getattr(resp, "url", "")), int(status)))
+
+                    resp_handler = _on_response
+                    page.on("response", _on_response)
+
+                target_url = chat_url or GEMINI_APP_URL
+                same_chat = bool(
+                    is_continuation
+                    and chat_url
+                    and str(getattr(page, "url", "")).rstrip("/") == chat_url.rstrip("/")
+                )
+                if not same_chat:
+                    await page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
+                await self._check_page_state(page, http_statuses)
+                await self._verify_page_identity(page, profile_dir, forbidden_emails_sha256)
+                await self._handle_known_or_unknown_dialogs(page)
+
+                composer = await self._first_visible(page, self.selectors.composer, timeout_ms=10000)
+                if composer is None:
+                    await self._check_page_state(page, http_statuses)
+                    raise GemdelegateError(
+                        "UI_SELECTOR_FAILED", "prompt composer not found", "verify session with `gmd status`"
+                    )
+
+                await ensure_task_mode(
+                    page,
+                    self.selectors.task_mode_button,
+                    first_visible=self._first_visible,
+                    required=chat_url is None and not is_continuation,
+                    pace_after_click_s=self.pace_after_click_s,
+                    sleep_fn=self._sleep_fn,
+                )
+                composer = await self._first_visible(page, self.selectors.composer, timeout_ms=5000) or composer
+                if model is not None:
+                    await self._select_model(page, model)
+
+                before_count, _before_last_fp = await snapshot_responses(page, self.selectors.response_container)
+
+                await self._click_and_pace(composer)
+                await self._input_prompt(page, composer, prompt)
+                send_btn = await self._first_visible(page, self.selectors.send_button, timeout_ms=3000)
+                if send_btn is not None:
+                    await self._click_and_pace(send_btn)
+                else:
+                    await composer.press("Enter")
+                    await self._pace_after_click()
+
+                deadline = time.monotonic() + timeout_s
+                emitted = ""
+                pre_nudge_reply = ""
+                last_change = time.monotonic()
+                saw_response = False
+                nudged = False
+                stability = ReplyStability()
+
+                while time.monotonic() < deadline:
+                    await self._check_page_state(page, http_statuses)
+                    if on_poll is not None and (early := on_poll()) is not None:
+                        return AskResponse(
+                            response=early.response, model=early.model or model, chat_url=early.chat_url or page.url
+                        )
+                    latest = await read_new_response(page, self.selectors.response_container, before_count)
+                    current_text = ""
+                    if latest is not None:
+                        current_text = latest
+                        saw_response = True
+                    if len(current_text) > len(emitted):
+                        delta = current_text[len(emitted) :]
+                        emitted = current_text
+                        last_change = time.monotonic()
+                        if on_delta is not None:
+                            on_delta(delta)
+
+                    generating = await self._any_visible_now(page, self.selectors.stop_button)
+                    tool_active = await self._any_visible_now(page, self.selectors.tool_activity_indicator)
+                    if approval_tracker is not None:
+                        card_visible = await handle_approval_card(
+                            page, self.selectors.approval_card, approval_tracker,
+                            profile=profile_name, task_id=task_id, poll_interval_ms=poll_interval_ms,
+                        )
+                    else:
+                        card_visible = await self._any_visible_now(page, self.selectors.approval_card)
+                    busy = generating or tool_active or card_visible
+                    if on_poll is not None:
+                        if stability.observe(emitted, busy=busy, now=time.monotonic()):
+                            if nudge_prompt and not nudged:
+                                pre_nudge_reply = emitted
+                                nudge_composer = await self._first_visible(
+                                    page, self.selectors.composer, timeout_ms=5000
+                                )
+                                if nudge_composer is None:
+                                    return AskResponse(
+                                        response=pre_nudge_reply.strip(), model=model, chat_url=page.url
+                                    )
+                                before_count, _ = await snapshot_responses(page, self.selectors.response_container)
+                                await self._click_and_pace(nudge_composer)
+                                await self._input_prompt(page, nudge_composer, nudge_prompt)
+                                nudge_send = await self._first_visible(
+                                    page, self.selectors.send_button, timeout_ms=3000
+                                )
+                                if nudge_send is not None:
+                                    await self._click_and_pace(nudge_send)
+                                else:
+                                    await nudge_composer.press("Enter")
+                                    await self._pace_after_click()
+                                nudged = True
+                                stability.reset()
+                                emitted = ""
+                                saw_response = False
+                                last_change = time.monotonic()
+                                deadline = time.monotonic() + max(nudge_wait_s, 0.0)
+                            else:
+                                reply_text = (emitted or pre_nudge_reply).strip()
+                                return AskResponse(response=reply_text, model=model, chat_url=page.url)
+                    elif busy:
+                        last_change = time.monotonic()
+                    elif saw_response and (time.monotonic() - last_change) * 1000 >= settle_ms:
+                        return AskResponse(response=emitted.strip(), model=model, chat_url=page.url)
+                    await asyncio.sleep(poll_interval_ms / 1000.0)
+
+                if nudged:
+                    reply_text = (emitted or pre_nudge_reply).strip()
+                    return AskResponse(response=reply_text, model=model, chat_url=page.url)
+
+                raise GemdelegateError(
+                    "RESPONSE_TIMEOUT", f"Gemini response timed out after {timeout_s}s", "increase --timeout"
+                )
+            except GemdelegateError as exc:
+                if exc.code == "UI_SELECTOR_FAILED" and dump_dom_dir is not None and page is not None:
+                    await dump_page_dom(page, dump_dom_dir)
+                raise
+            finally:
+                if page is not None and resp_handler is not None and hasattr(page, "remove_listener"):
+                    with contextlib.suppress(Exception):
+                        page.remove_listener("response", resp_handler)
+                if page is not None and not reuse_tab:
+                    with contextlib.suppress(Exception):
+                        await page.close()
+                with contextlib.suppress(Exception):
+                    await browser.close()
+
+    async def probe_auth(
+        self, *, profile_dir: Path, proxy_url: str, timezone: str, max_concurrency: int,
+        browser_binary: str = "", extra_args: list[str] | None = None,
+        password_store: str = "basic", headed: bool = True, keep_alive: bool = True,
+        webrtc_js_patch: bool = False,
+    ) -> bool:
+        from playwright.async_api import async_playwright
+
+        page = None
+        async with async_playwright() as p:
+            exe = resolve_browser_binary(browser_binary, p.chromium.executable_path)
+            meta = ensure_cdp_browser(
+                profile_dir, proxy_url=proxy_url, timezone=timezone, headed=headed,
+                browser_binary=exe, extra_args=extra_args,
+                max_concurrency=max_concurrency, password_store=password_store,
+            )
+            browser = await p.chromium.connect_over_cdp(meta.ws_url)
+            reuse_tab = keep_alive and max_concurrency <= 1
+            authenticated = False
+            try:
+                page, _ = await self._acquire_page(
+                    browser, timezone, webrtc_js_patch=webrtc_js_patch, reuse_tab=reuse_tab
+                )
+                await page.goto(GEMINI_APP_URL, wait_until="domcontentloaded", timeout=30000)
+                self.last_page_lang = None
+                with contextlib.suppress(Exception):
+                    lang_val = await page.evaluate("() => document.documentElement.lang || ''")
+                    if isinstance(lang_val, str) and lang_val.strip():
+                        self.last_page_lang = lang_val.strip()
+                if await self._first_visible(page, self.selectors.sign_in_indicator, timeout_ms=1500) is not None:
+                    return False
+                authenticated = await self._first_visible(page, self.selectors.composer, timeout_ms=5000) is not None
+                return authenticated
+            finally:
+                if page is not None and not reuse_tab:
+                    with contextlib.suppress(Exception):
+                        await page.close()
+                with contextlib.suppress(Exception):
+                    await browser.close()
+                if not keep_alive or not authenticated:
+                    self.shutdown_if_idle(profile_dir, max_concurrency)
+
+    async def headed_login(
+        self, *, profile_dir: Path, proxy_url: str, timezone: str, timeout_s: float,
+        browser_binary: str = "", extra_args: list[str] | None = None, password_store: str = "basic",
+    ) -> None:
+        exe = resolve_browser_binary(browser_binary, "")
+        if not exe:
+            from playwright.async_api import async_playwright
+            async with async_playwright() as p:
+                exe = resolve_browser_binary(browser_binary, p.chromium.executable_path)
+        await asyncio.to_thread(
+            launch_standalone_login, profile_dir, url=GEMINI_APP_URL, proxy_url=proxy_url, timezone=timezone,
+            timeout_s=timeout_s, browser_binary=exe, extra_args=extra_args, password_store=password_store,
+        )

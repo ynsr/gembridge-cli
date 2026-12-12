@@ -1,8 +1,8 @@
-"""Unit tests for gembridge.config: TOML load/save/validate and profile CRUD."""
+"""Unit tests for gemdelegate.config: TOML load/save/validate and profile CRUD."""
 
 import pytest
 
-from gembridge.config import (
+from gemdelegate.config import (
     Config,
     ProfileConfig,
     add_profile,
@@ -15,11 +15,11 @@ from gembridge.config import (
     use_profile,
     validate_profile_name,
 )
-from gembridge.errors import GembridgeError
+from gemdelegate.errors import GemdelegateError
 
 
 def test_default_config_when_missing(monkeypatch, tmp_path):
-    monkeypatch.setenv("GEMBRIDGE_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(tmp_path / "cfg"))
     cfg = load_config()
     assert isinstance(cfg, Config)
     assert cfg.proxy.url == "socks5://localhost:20170"
@@ -34,8 +34,8 @@ def test_corrupt_toml_raises_config_error(monkeypatch, tmp_path):
     cfg_dir.mkdir(parents=True, exist_ok=True)
     bad_file = cfg_dir / "config.toml"
     bad_file.write_text("default_profile = [unclosed\n", encoding="utf-8")
-    monkeypatch.setenv("GEMBRIDGE_CONFIG_DIR", str(cfg_dir))
-    with pytest.raises(GembridgeError) as exc_info:
+    monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(cfg_dir))
+    with pytest.raises(GemdelegateError) as exc_info:
         load_config()
     assert exc_info.value.code == "CONFIG_ERROR"
     assert exc_info.value.exit_code == 2
@@ -44,15 +44,15 @@ def test_corrupt_toml_raises_config_error(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("bad_name", ["../evil", "a/b", "bad name", "", ".hidden", "-dash"])
 def test_invalid_profile_name_rejected(bad_name):
-    with pytest.raises(GembridgeError) as exc_info:
+    with pytest.raises(GemdelegateError) as exc_info:
         validate_profile_name(bad_name)
     assert exc_info.value.code == "CONFIG_ERROR"
     assert exc_info.value.exit_code == 2
 
 
 def test_profile_crud_roundtrip(monkeypatch, tmp_path):
-    monkeypatch.setenv("GEMBRIDGE_CONFIG_DIR", str(tmp_path / "cfg"))
-    monkeypatch.setenv("GEMBRIDGE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("GEMDELEGATE_DATA_DIR", str(tmp_path / "data"))
 
     cfg, prof_dir = add_profile(
         name="work-paid",
@@ -82,38 +82,38 @@ def test_unknown_keys_rejected_by_pydantic(monkeypatch, tmp_path):
     cfg_dir = tmp_path / "cfg"
     cfg_dir.mkdir(parents=True, exist_ok=True)
     (cfg_dir / "config.toml").write_text("bogus_key = 123\n", encoding="utf-8")
-    monkeypatch.setenv("GEMBRIDGE_CONFIG_DIR", str(cfg_dir))
-    with pytest.raises(GembridgeError) as exc_info:
+    monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(cfg_dir))
+    with pytest.raises(GemdelegateError) as exc_info:
         load_config()
     assert exc_info.value.code == "CONFIG_ERROR"
 
 
 def test_duplicate_profile_raises_config_error(monkeypatch, tmp_path):
-    monkeypatch.setenv("GEMBRIDGE_CONFIG_DIR", str(tmp_path / "cfg"))
-    monkeypatch.setenv("GEMBRIDGE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("GEMDELEGATE_DATA_DIR", str(tmp_path / "data"))
     add_profile(name="work", profile_type="free")
-    with pytest.raises(GembridgeError) as exc_info:
+    with pytest.raises(GemdelegateError) as exc_info:
         add_profile(name="work", profile_type="paid")
     assert exc_info.value.code == "CONFIG_ERROR"
     assert exc_info.value.exit_code == 2
 
 
 def test_use_and_remove_missing_profile_raise_not_found(monkeypatch, tmp_path):
-    monkeypatch.setenv("GEMBRIDGE_CONFIG_DIR", str(tmp_path / "cfg"))
-    with pytest.raises(GembridgeError) as use_exc:
+    monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(tmp_path / "cfg"))
+    with pytest.raises(GemdelegateError) as use_exc:
         use_profile("missing")
     assert use_exc.value.code == "PROFILE_NOT_FOUND"
     assert use_exc.value.exit_code == 2
 
-    with pytest.raises(GembridgeError) as rm_exc:
+    with pytest.raises(GemdelegateError) as rm_exc:
         remove_profile("missing")
     assert rm_exc.value.code == "PROFILE_NOT_FOUND"
     assert rm_exc.value.exit_code == 2
 
 
 def test_remove_default_profile_promotes_next_and_keeps_data_when_disabled(monkeypatch, tmp_path):
-    monkeypatch.setenv("GEMBRIDGE_CONFIG_DIR", str(tmp_path / "cfg"))
-    monkeypatch.setenv("GEMBRIDGE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("GEMDELEGATE_DATA_DIR", str(tmp_path / "data"))
     _, dir_a = add_profile(name="alpha", profile_type="free")
     add_profile(name="beta", profile_type="paid")
 
@@ -124,17 +124,18 @@ def test_remove_default_profile_promotes_next_and_keeps_data_when_disabled(monke
 
 
 def test_dangling_default_profile_rejected_on_load(monkeypatch, tmp_path):
-    monkeypatch.setenv("GEMBRIDGE_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(tmp_path / "cfg"))
     cfg = Config(default_profile="ghost")
     save_config(cfg)
-    with pytest.raises(GembridgeError) as exc_info:
+    with pytest.raises(GemdelegateError) as exc_info:
         load_config()
     assert exc_info.value.code == "CONFIG_ERROR"
 
 
 def test_resolve_profile_dir_custom_and_state_dir(monkeypatch, tmp_path):
-    custom_dir = tmp_path / "custom-browser"
-    monkeypatch.setenv("GEMBRIDGE_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("GEMDELEGATE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
+    custom_dir = tmp_path / "data" / "profiles" / "custom-browser"
     assert state_dir() == tmp_path / "state"
     prof = ProfileConfig(type="free", user_data_dir=str(custom_dir))
     assert resolve_profile_dir("work", prof) == custom_dir.resolve()
@@ -146,15 +147,68 @@ def test_resolve_profile_dir_custom_and_state_dir(monkeypatch, tmp_path):
         "[proxy]\nconnect_timeout_s = 0\n",
         "[proxy]\nconnect_timeout_s = 61\n",
         "[proxy]\ntz_check_interval_s = -1\n",
+        "[proxy]\nexpected_country = \"USA\"\n",
+        "[proxy]\nexpected_country = \"1\"\n",
+        "[proxy]\nexpected_country = \"\"\n",
         "[profiles.bad]\ntype = \"free\"\nmax_concurrency = 0\n",
         "[profiles.bad]\ntype = \"free\"\nmax_concurrency = 4\n",
+        "[profiles.bad]\ntype = \"free\"\nexpected_country = \"12\"\n",
+        "[browser]\nunknown_key = true\n",
+        "[pacing]\nmin_delay_s = -1\n",
+        "[pacing]\ndaily_cap = -5\n",
+        "[pacing]\nmodel_cooldown_s = -0.1\n",
+        "[pacing]\nextra_field = true\n",
     ],
 )
 def test_range_validators_reject_out_of_bounds(monkeypatch, tmp_path, toml_body):
     cfg_dir = tmp_path / "cfg"
     cfg_dir.mkdir(parents=True, exist_ok=True)
     (cfg_dir / "config.toml").write_text(toml_body, encoding="utf-8")
-    monkeypatch.setenv("GEMBRIDGE_CONFIG_DIR", str(cfg_dir))
-    with pytest.raises(GembridgeError) as exc_info:
+    monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(cfg_dir))
+    with pytest.raises(GemdelegateError) as exc_info:
         load_config()
     assert exc_info.value.code == "CONFIG_ERROR"
+
+
+def test_expected_country_normalization_and_browser_config_defaults(monkeypatch, tmp_path):
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "config.toml").write_text(
+        '[proxy]\nexpected_country = " us "\n\n'
+        '[browser]\nheaded_default = false\nkeep_alive = false\nwebrtc_js_patch = true\n\n'
+        '[profiles.p1]\ntype = "paid"\nexpected_country = "de"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(cfg_dir))
+    cfg = load_config()
+    assert cfg.proxy.expected_country == "US"
+    assert cfg.profiles["p1"].expected_country == "DE"
+    assert cfg.browser.headed_default is False
+    assert cfg.browser.keep_alive is False
+    assert cfg.browser.webrtc_js_patch is True
+
+    default_cfg = Config()
+    assert default_cfg.browser.headed_default is True
+    assert default_cfg.browser.keep_alive is True
+    assert default_cfg.browser.webrtc_js_patch is False
+    assert default_cfg.proxy.expected_country is None
+    assert default_cfg.pacing.min_delay_s == 5.0
+    assert default_cfg.pacing.daily_cap == 50
+    assert default_cfg.pacing.model_cooldown_s == 0.0
+    assert default_cfg.pacing.wait_for_delay is True
+
+
+def test_resolve_profile_dir_rejects_profiles_root_itself(monkeypatch, tmp_path):
+    monkeypatch.setenv("GEMDELEGATE_DATA_DIR", str(tmp_path / "data"))
+    profiles_root = tmp_path / "data" / "profiles"
+    prof = ProfileConfig(type="free", user_data_dir=str(profiles_root))
+    with pytest.raises(GemdelegateError) as exc_info:
+        resolve_profile_dir("work", prof)
+    assert exc_info.value.code == "CONFIG_ERROR"
+
+
+def test_save_config_sets_0600_permissions(monkeypatch, tmp_path):
+    cfg_dir = tmp_path / "cfg"
+    monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(cfg_dir))
+    saved = save_config(Config())
+    assert (saved.stat().st_mode & 0o777) == 0o600

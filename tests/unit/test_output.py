@@ -5,8 +5,8 @@ from __future__ import annotations
 import io
 import json
 
-from gembridge.errors import GembridgeError
-from gembridge.output import (
+from gemdelegate.errors import GemdelegateError
+from gemdelegate.output import (
     emit_ask_result,
     emit_error,
     emit_records,
@@ -15,7 +15,7 @@ from gembridge.output import (
     emit_stream_start,
     resolve_output_format,
 )
-from gembridge.runner import AskResult
+from gemdelegate.runner import AskResult
 
 
 def test_output_format_resolution():
@@ -43,6 +43,9 @@ def test_emit_json_and_jsonl():
     emit_ask_result(res, "json", stdout=out, stderr=err)
     parsed = json.loads(out.getvalue())
     assert parsed["response"] == "hi"
+    assert parsed["untrusted"] is True
+    assert parsed["status"] == "ok"
+    assert parsed["changed_files"] == []
     assert err.getvalue() == ""
 
     sout = io.StringIO()
@@ -124,12 +127,12 @@ def test_emit_records_formats_and_empty_csv_tsv_headers():
 
 def test_emit_error_json_vs_human():
     err_json = io.StringIO()
-    emit_error(GembridgeError("PROXY_UNREACHABLE", "down", "start proxy"), json_mode=True, stderr=err_json)
+    emit_error(GemdelegateError("PROXY_UNREACHABLE", "down", "start proxy"), json_mode=True, stderr=err_json)
     assert json.loads(err_json.getvalue())["error"]["code"] == "PROXY_UNREACHABLE"
 
     err_human = io.StringIO()
     emit_error(
-        GembridgeError("PROXY_UNREACHABLE", "down", "start proxy"),
+        GemdelegateError("PROXY_UNREACHABLE", "down", "start proxy"),
         json_mode=False,
         no_color=True,
         stderr=err_human,

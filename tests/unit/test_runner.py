@@ -8,11 +8,12 @@ import threading
 import httpx
 import pytest
 
-from gembridge.backend import FakeBackend
-from gembridge.config import Config, ProfileConfig
-from gembridge.errors import EXIT_PARTIAL, GembridgeError
-from gembridge.locking import active_slot_count
-from gembridge.runner import execute_ask, execute_status, resolve_model
+from gemdelegate.backend import FakeBackend
+from gemdelegate.config import Config, ProfileConfig
+from gemdelegate.errors import EXIT_PARTIAL, EXIT_RATE_LIMITED, GemdelegateError
+from gemdelegate.locking import active_slot_count
+from gemdelegate.runner import execute_ask, execute_status, resolve_model
+from gemdelegate.safety import read_halt_state
 
 
 def _start_socks5_ok():
@@ -39,24 +40,31 @@ def _start_socks5_ok():
     return port, t, stop
 
 
-def test_resolve_model_precedence_and_none():
+def test_resolve_model_precedence_and_default_fallback():
+    from gemdelegate.model_match import DEFAULT_FALLBACK_MODEL, DEFAULT_FREE_MODEL
+
     prof_with = ProfileConfig(type="paid", default_model="Gemini 4 Neon")
-    prof_none = ProfileConfig(type="free", default_model=None)
-    assert resolve_model("Custom", prof_with, {"GEMBRIDGE_MODEL": "EnvModel"}) == "Custom"
-    assert resolve_model(None, prof_with, {"GEMBRIDGE_MODEL": "EnvModel"}) == "EnvModel"
+    prof_free = ProfileConfig(type="free", default_model=None)
+    prof_paid = ProfileConfig(type="paid", default_model=None)
+    assert resolve_model("Custom", prof_with, {"GEMDELEGATE_MODEL": "EnvModel"}) == "Custom"
+    assert resolve_model(None, prof_with, {"GEMDELEGATE_MODEL": "EnvModel"}) == "EnvModel"
     assert resolve_model(None, prof_with, {}) == "Gemini 4 Neon"
-    assert resolve_model(None, prof_none, {}) is None
+    assert resolve_model(None, prof_free, {}) == DEFAULT_FREE_MODEL == "Hydrogen"
+    assert resolve_model(None, prof_paid, {}) == DEFAULT_FALLBACK_MODEL == "Neon, Hydrogen"
 
 
 def test_execute_ask_streams_and_promotes_partial_error_to_exit_4(monkeypatch, tmp_path):
-    monkeypatch.setenv("GEMBRIDGE_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
     port, t, stop = _start_socks5_ok()
     try:
+        pdir = tmp_path / "data" / "profiles" / "p1"
         cfg = Config(
             default_profile="free-1",
-            profiles={"free-1": ProfileConfig(type="free", user_data_dir=str(tmp_path / "p1"))},
+            profiles={"free-1": ProfileConfig(type="free", user_data_dir=str(pdir))},
         )
         cfg.proxy.url = f"socks5://127.0.0.1:{port}"
+        cfg.pacing.min_delay_s = 0.0
+        cfg.mcp.enabled = False
         tz_t = httpx.MockTransport(
             lambda req: httpx.Response(200, json={"ip": "1.2.3.4", "timezone": "America/New_York"})
         )
@@ -78,16 +86,16 @@ def test_execute_ask_streams_and_promotes_partial_error_to_exit_4(monkeypatch, t
         assert res.profile == "free-1"
         assert res.profile_type == "free"
         assert res.repo_path == str(tmp_path.resolve())
-        assert starts == [(None, "free-1", "free", str(tmp_path.resolve()))]
-        assert fb_ok.calls[0]["model"] is None
-        assert active_slot_count(tmp_path / "p1", 3) == 0
+        assert starts == [("Hydrogen", "free-1", "free", str(tmp_path.resolve()))]
+        assert fb_ok.calls[0]["model"] == "Hydrogen"
+        assert active_slot_count(pdir, 3) == 0
 
         # Review Focus #5: error AFTER >=1 delta -> exit 4
         fb_partial = FakeBackend(
             chunks=["partial-chunk"],
-            fail_after_chunks=GembridgeError("RESPONSE_TIMEOUT", "stalled", "retry"),
+            fail_after_chunks=GemdelegateError("RESPONSE_TIMEOUT", "stalled", "retry"),
         )
-        with pytest.raises(GembridgeError) as exc_partial:
+        with pytest.raises(GemdelegateError) as exc_partial:
             execute_ask(
                 cfg,
                 prompt_arg="hello",
@@ -98,14 +106,14 @@ def test_execute_ask_streams_and_promotes_partial_error_to_exit_4(monkeypatch, t
             )
         assert exc_partial.value.exit_code == EXIT_PARTIAL
         assert exc_partial.value.code == "PARTIAL_RESPONSE"
-        assert active_slot_count(tmp_path / "p1", 3) == 0
+        assert active_slot_count(pdir, 3) == 0
 
         # Error BEFORE any delta -> preserve original exit code (1)
         fb_early = FakeBackend(
             chunks=["unused"],
-            fail_before_stream=GembridgeError("RESPONSE_TIMEOUT", "stalled", "retry"),
+            fail_before_stream=GemdelegateError("RESPONSE_TIMEOUT", "stalled", "retry"),
         )
-        with pytest.raises(GembridgeError) as exc_early:
+        with pytest.raises(GemdelegateError) as exc_early:
             execute_ask(
                 cfg,
                 prompt_arg="hello",
@@ -115,14 +123,14 @@ def test_execute_ask_streams_and_promotes_partial_error_to_exit_4(monkeypatch, t
                 on_delta=lambda _: None,
             )
         assert exc_early.value.exit_code == 1
-        assert active_slot_count(tmp_path / "p1", 3) == 0
+        assert active_slot_count(pdir, 3) == 0
 
         # Non-streaming error AFTER chunks (on_delta=None) -> preserve original exit code (1), NOT PARTIAL_RESPONSE (4)
         fb_non_stream = FakeBackend(
             chunks=["partial-chunk"],
-            fail_after_chunks=GembridgeError("RESPONSE_TIMEOUT", "stalled", "retry"),
+            fail_after_chunks=GemdelegateError("RESPONSE_TIMEOUT", "stalled", "retry"),
         )
-        with pytest.raises(GembridgeError) as exc_non_stream:
+        with pytest.raises(GemdelegateError) as exc_non_stream:
             execute_ask(
                 cfg,
                 prompt_arg="hello",
@@ -133,22 +141,45 @@ def test_execute_ask_streams_and_promotes_partial_error_to_exit_4(monkeypatch, t
             )
         assert exc_non_stream.value.exit_code == 1
         assert exc_non_stream.value.code == "RESPONSE_TIMEOUT"
-        assert fb_non_stream.shutdown_idle_calls == 1
-        assert active_slot_count(tmp_path / "p1", 3) == 0
+        assert fb_non_stream.shutdown_idle_calls == 0
+        assert fb_ok.calls[0]["headed"] is True
+        assert fb_ok.calls[0]["webrtc_js_patch"] is False
+        assert fb_ok.calls[0]["keep_alive"] is True
+        assert active_slot_count(pdir, 3) == 0
+
+        # When keep_alive=False, shutdown_if_idle IS called and headed=False overrides headed_default
+        cfg.browser.keep_alive = False
+        cfg.browser.webrtc_js_patch = True
+        fb_nokeep = FakeBackend(chunks=["ok"])
+        execute_ask(
+            cfg,
+            prompt_arg="hello",
+            cwd=tmp_path,
+            headed=False,
+            backend=fb_nokeep,
+            geoip_transport=tz_t,
+        )
+        assert fb_nokeep.shutdown_idle_calls == 1
+        assert fb_nokeep.calls[0]["headed"] is False
+        assert fb_nokeep.calls[0]["webrtc_js_patch"] is True
+        assert fb_nokeep.calls[0]["keep_alive"] is False
     finally:
         stop.set()
         t.join(timeout=1.0)
 
 
 def test_execute_status_returns_profile_state(monkeypatch, tmp_path):
-    monkeypatch.setenv("GEMBRIDGE_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
     port, t, stop = _start_socks5_ok()
     try:
+        paid_dir = tmp_path / "data" / "profiles" / "paid"
         cfg = Config(
             default_profile="paid-1",
-            profiles={"paid-1": ProfileConfig(type="paid", max_concurrency=2, user_data_dir=str(tmp_path / "paid"))},
+            profiles={"paid-1": ProfileConfig(type="paid", max_concurrency=2, user_data_dir=str(paid_dir))},
         )
         cfg.proxy.url = f"socks5://127.0.0.1:{port}"
+        cfg.pacing.min_delay_s = 0.0
+        cfg.mcp.enabled = False
         tz_t = httpx.MockTransport(
             lambda req: httpx.Response(200, json={"ip": "5.6.7.8", "timezone": "America/New_York"})
         )
@@ -162,6 +193,316 @@ def test_execute_status_returns_profile_state(monkeypatch, tmp_path):
         assert st.authenticated is True
         assert st.active_slots == 0
         assert st.max_concurrency == 2
+    finally:
+        stop.set()
+        t.join(timeout=1.0)
+
+
+def test_execute_ask_enforces_pacing_daily_cap_without_halting(monkeypatch, tmp_path):
+    monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
+    port, t, stop = _start_socks5_ok()
+    try:
+        pdir = tmp_path / "data" / "profiles" / "paced"
+        cfg = Config(
+            default_profile="paced",
+            profiles={"paced": ProfileConfig(type="paid", user_data_dir=str(pdir))},
+        )
+        cfg.proxy.url = f"socks5://127.0.0.1:{port}"
+        cfg.pacing.min_delay_s = 0.0
+        cfg.pacing.daily_cap = 1
+        cfg.mcp.enabled = False
+        tz_t = httpx.MockTransport(
+            lambda req: httpx.Response(200, json={"ip": "1.2.3.4", "timezone": "America/New_York"})
+        )
+
+        fb = FakeBackend(chunks=["ok"])
+        res = execute_ask(cfg, prompt_arg="first", cwd=tmp_path, backend=fb, geoip_transport=tz_t)
+        assert res.response == "ok"
+        assert len(fb.calls) == 1
+
+        # Second call hits daily cap -> RATE_LIMITED (exit 6), backend not invoked, profile NOT halted
+        with pytest.raises(GemdelegateError) as exc_info:
+            execute_ask(cfg, prompt_arg="second", cwd=tmp_path, backend=fb, geoip_transport=tz_t)
+        assert exc_info.value.code == "RATE_LIMITED"
+        assert exc_info.value.exit_code == EXIT_RATE_LIMITED
+        assert len(fb.calls) == 1
+        assert read_halt_state(pdir) is None
+    finally:
+        stop.set()
+        t.join(timeout=1.0)
+
+
+def test_execute_ask_mcp_pull_mode_reported_and_unreported(monkeypatch, tmp_path):
+    import re
+
+    from gemdelegate.task_queue import report_task_done
+
+    monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
+    port, t, stop = _start_socks5_ok()
+    try:
+        pdir = tmp_path / "data" / "profiles" / "mcp1"
+        cfg = Config(
+            default_profile="mcp1",
+            profiles={"mcp1": ProfileConfig(type="paid", user_data_dir=str(pdir))},
+        )
+        cfg.proxy.url = f"socks5://127.0.0.1:{port}"
+        cfg.pacing.min_delay_s = 0.0
+        tz_t = httpx.MockTransport(
+            lambda _req: httpx.Response(200, json={"ip": "1.2.3.4", "timezone": "America/New_York"})
+        )
+        hub_ok = httpx.MockTransport(lambda _req: httpx.Response(200, json={"status": "ok"}))
+
+        def _simulate_gemini_report(wakeup_prompt: str) -> None:
+            m = re.search(r'task_id="([^"]+)"', wakeup_prompt)
+            assert m is not None
+            report_task_done(
+                m.group(1),
+                outcome="completed",
+                summary="Done via MCP",
+                changed_files=["a.py"],
+                commands_run=["pytest"],
+            )
+
+        fb_reported = FakeBackend(chunks=["DOM chatter"], on_ask=_simulate_gemini_report)
+        res = execute_ask(
+            cfg,
+            prompt_arg="Implement feature",
+            cwd=tmp_path,
+            backend=fb_reported,
+            geoip_transport=tz_t,
+            hub_transport=hub_ok,
+        )
+        assert res.status == "ok"
+        assert res.outcome == "completed"
+        assert res.task_id is not None
+        assert res.summary == "Done via MCP"
+        assert res.response == "Done via MCP"
+        assert res.changed_files == ("a.py",)
+        assert res.commands_run == ("pytest",)
+        assert res.untrusted is True
+        sent_prompt = fb_reported.calls[0]["prompt"]
+        assert "@Gembridge" in sent_prompt
+        assert "Implement feature" in sent_prompt
+        assert "Workspace:" in sent_prompt
+        assert "gmd__report_task_done" in sent_prompt
+        assert "gmd__get_pending_task" not in sent_prompt
+
+        # DOM settles without calling report_task_done -> completed_unreported
+        fb_unreported = FakeBackend(chunks=["Fallback DOM answer"])
+        res_un = execute_ask(
+            cfg,
+            prompt_arg="Just explain",
+            cwd=tmp_path,
+            backend=fb_unreported,
+            geoip_transport=tz_t,
+            hub_transport=hub_ok,
+        )
+        assert res_un.status == "completed_unreported"
+        assert res_un.outcome == "completed"
+        assert res_un.task_id is not None
+        assert res_un.summary == "Fallback DOM answer"
+        assert res_un.untrusted is True
+    finally:
+        stop.set()
+        t.join(timeout=1.0)
+
+
+def test_execute_ask_mcp_unavailable_and_allow_dom_fallback_safety(monkeypatch, tmp_path):
+    from gemdelegate.errors import EXIT_NEEDS_HUMAN, EXIT_NETWORK
+
+    monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
+    port, t, stop = _start_socks5_ok()
+    try:
+        pdir = tmp_path / "data" / "profiles" / "mcp2"
+        cfg = Config(
+            default_profile="mcp2",
+            profiles={"mcp2": ProfileConfig(type="paid", user_data_dir=str(pdir))},
+        )
+        cfg.proxy.url = f"socks5://127.0.0.1:{port}"
+        cfg.pacing.min_delay_s = 0.0
+        tz_t = httpx.MockTransport(
+            lambda _req: httpx.Response(200, json={"ip": "1.2.3.4", "timezone": "America/New_York"})
+        )
+        hub_down = httpx.MockTransport(lambda _req: httpx.Response(503, text="down"))
+
+        # Without --allow-dom-fallback -> MCP_UNAVAILABLE (exit 3)
+        fb = FakeBackend(chunks=["unused"])
+        with pytest.raises(GemdelegateError) as exc_unavail:
+            execute_ask(
+                cfg,
+                prompt_arg="hello",
+                cwd=tmp_path,
+                backend=fb,
+                geoip_transport=tz_t,
+                hub_transport=hub_down,
+            )
+        assert exc_unavail.value.code == "MCP_UNAVAILABLE"
+        assert exc_unavail.value.exit_code == EXIT_NETWORK
+        assert len(fb.calls) == 0
+
+        # With --allow-dom-fallback -> falls back to direct DOM prompt
+        res_fb = execute_ask(
+            cfg,
+            prompt_arg="hello",
+            cwd=tmp_path,
+            allow_dom_fallback=True,
+            backend=fb,
+            geoip_transport=tz_t,
+            hub_transport=hub_down,
+        )
+        assert res_fb.status == "ok"
+        assert res_fb.task_id is None
+        assert res_fb.response == "unused"
+        assert "@Gemdelegate" in fb.calls[0]["prompt"]
+
+        # --allow-dom-fallback MUST NEVER swallow NEEDS_HUMAN or RATE_LIMITED
+        hub_ok = httpx.MockTransport(lambda _req: httpx.Response(200, json={"status": "ok"}))
+        fb_human = FakeBackend(
+            fail_before_stream=GemdelegateError("VERIFICATION_REQUIRED", "captcha", "resolve manually")
+        )
+        with pytest.raises(GemdelegateError) as exc_human:
+            execute_ask(
+                cfg,
+                prompt_arg="hello",
+                cwd=tmp_path,
+                allow_dom_fallback=True,
+                backend=fb_human,
+                geoip_transport=tz_t,
+                hub_transport=hub_ok,
+            )
+        assert exc_human.value.code == "VERIFICATION_REQUIRED"
+        assert exc_human.value.exit_code == EXIT_NEEDS_HUMAN
+        assert read_halt_state(pdir) is not None
+
+        # Clear halt and verify RATE_LIMITED is never swallowed either
+        (pdir / ".halted.json").unlink()
+        fb_rl = FakeBackend(fail_before_stream=GemdelegateError("RATE_LIMITED", "429", "wait"))
+        with pytest.raises(GemdelegateError) as exc_rl:
+            execute_ask(
+                cfg,
+                prompt_arg="hello",
+                cwd=tmp_path,
+                allow_dom_fallback=True,
+                backend=fb_rl,
+                geoip_transport=tz_t,
+                hub_transport=hub_ok,
+            )
+        assert exc_rl.value.code == "RATE_LIMITED"
+        assert exc_rl.value.exit_code == EXIT_RATE_LIMITED
+    finally:
+        stop.set()
+        t.join(timeout=1.0)
+
+
+def test_execute_ask_inline_large_prompt_and_pull_task_override(monkeypatch, tmp_path):
+    import re
+
+    from typer.testing import CliRunner
+
+    from gemdelegate.cli import app
+    from gemdelegate.task_queue import report_task_done
+
+    monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
+    port, t, stop = _start_socks5_ok()
+    try:
+        pdir = tmp_path / "data" / "profiles" / "mcp3"
+        cfg = Config(
+            default_profile="mcp3",
+            profiles={"mcp3": ProfileConfig(type="paid", user_data_dir=str(pdir))},
+        )
+        cfg.proxy.url = f"socks5://127.0.0.1:{port}"
+        cfg.pacing.min_delay_s = 0.0
+        tz_t = httpx.MockTransport(
+            lambda _req: httpx.Response(200, json={"ip": "1.2.3.4", "timezone": "America/New_York"})
+        )
+        hub_ok = httpx.MockTransport(lambda _req: httpx.Response(200, json={"status": "ok"}))
+
+        def _auto_report(sent: str) -> None:
+            m = re.search(r'task_id="([^"]+)"', sent)
+            assert m is not None
+            report_task_done(m.group(1), outcome="completed", summary="ok")
+
+        # 1. Default inline mode accepts >44 KB prompt without hitting GemBridge pull cap
+        big_prompt = "x" * 45_000
+        fb_big = FakeBackend(chunks=["DOM"], on_ask=_auto_report)
+        res_big = execute_ask(
+            cfg,
+            prompt_arg=big_prompt,
+            cwd=tmp_path,
+            backend=fb_big,
+            geoip_transport=tz_t,
+            hub_transport=hub_ok,
+        )
+        assert res_big.status == "ok"
+        assert big_prompt in fb_big.calls[0]["prompt"]
+        assert "gmd__get_pending_task" not in fb_big.calls[0]["prompt"]
+
+        # 2. pull_task=True uses gmd__get_pending_task and enforces 44 KB cap
+        fb_pull = FakeBackend(chunks=["DOM"], on_ask=_auto_report)
+        res_pull = execute_ask(
+            cfg,
+            prompt_arg="Short pull task",
+            cwd=tmp_path,
+            pull_task=True,
+            backend=fb_pull,
+            geoip_transport=tz_t,
+            hub_transport=hub_ok,
+        )
+        assert res_pull.status == "ok"
+        assert "gmd__get_pending_task" in fb_pull.calls[0]["prompt"]
+        assert "Short pull task" not in fb_pull.calls[0]["prompt"]
+
+        with pytest.raises(GemdelegateError) as exc_big_pull:
+            execute_ask(
+                cfg,
+                prompt_arg=big_prompt,
+                cwd=tmp_path,
+                pull_task=True,
+                backend=fb_pull,
+                geoip_transport=tz_t,
+                hub_transport=hub_ok,
+            )
+        assert exc_big_pull.value.code == "INVALID_INPUT"
+
+        # 3. cfg.mcp.task_delivery = "pull" also selects pull mode
+        cfg.mcp.task_delivery = "pull"
+        fb_cfg_pull = FakeBackend(chunks=["DOM"], on_ask=_auto_report)
+        res_cfg_pull = execute_ask(
+            cfg,
+            prompt_arg="Config pull task",
+            cwd=tmp_path,
+            backend=fb_cfg_pull,
+            geoip_transport=tz_t,
+            hub_transport=hub_ok,
+        )
+        assert res_cfg_pull.status == "ok"
+        assert "gmd__get_pending_task" in fb_cfg_pull.calls[0]["prompt"]
+
+        # 4. CLI --pull-task flag wiring
+        captured: list[bool] = []
+
+        def _fake_execute_ask(_cfg: Config, **kwargs):
+            from gemdelegate.runner import AskResult
+
+            captured.append(bool(kwargs.get("pull_task")))
+            return AskResult(
+                response="ok",
+                model="pro",
+                profile="mcp3",
+                profile_type="paid",
+                chat_url="https://gemini.google.com/app/1",
+                repo_path=None,
+                elapsed_ms=10,
+                completed_at="2026-01-01T00:00:00Z",
+            )
+
+        monkeypatch.setattr("gemdelegate.cli.execute_ask", _fake_execute_ask)
+        runner = CliRunner()
+        r1 = runner.invoke(app, ["ask", "hi"])
+        r2 = runner.invoke(app, ["ask", "hi", "--pull-task"])
+        assert r1.exit_code == 0
+        assert r2.exit_code == 0
+        assert captured == [False, True]
     finally:
         stop.set()
         t.join(timeout=1.0)

@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Gemini</title>
+</head>
+<body>
+  <header>
+    <button data-test-id="bard-mode-menu-button" aria-label="Choose model">Gemini 2.5 Pro</button>
+    <button aria-label="Google Account: Side User (side@example.com)" data-email="side@example.com">S</button>
+  </header>
+
+  <main>
+    <model-response>
+      <message-content class="model-response-text">
+        <p>Checking repository files...</p>
+      </message-content>
+    </model-response>
+    <div data-test-id="tool-call-loading" aria-busy="true">
+      <mcp-tool-call-status>Calling tool: read_file</mcp-tool-call-status>
+    </div>
+  </main>
+
+  <footer>
+    <rich-textarea>
+      <div contenteditable="true" role="textbox" aria-label="Enter a prompt here"></div>
+    </rich-textarea>
+    <button aria-label="Stop response" data-test-id="stop-button">Stop</button>
+  </footer>
+</body>
+</html>

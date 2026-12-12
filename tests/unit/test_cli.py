@@ -6,7 +6,7 @@ import json
 
 from typer.testing import CliRunner
 
-from gembridge.cli import app
+from gemdelegate.cli import app
 
 runner = CliRunner()
 
@@ -21,7 +21,7 @@ def test_help_and_help_json():
     res_json = runner.invoke(app, ["--help-json"])
     assert res_json.exit_code == 0
     data = json.loads(res_json.stdout)
-    assert data["name"] == "gembridge"
+    assert data["name"] == "gemdelegate"
     assert len(data["commands"]) >= 5
 
 
@@ -35,13 +35,16 @@ def test_schema_command():
 
 
 def test_profile_crud_and_csv_header(monkeypatch, tmp_path):
-    monkeypatch.setenv("GEMBRIDGE_CONFIG_DIR", str(tmp_path / "cfg"))
-    monkeypatch.setenv("GEMBRIDGE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("GEMDELEGATE_DATA_DIR", str(tmp_path / "data"))
 
     # Empty profile list in CSV still emits header row
     res_csv = runner.invoke(app, ["profile", "list", "-o", "csv"])
     assert res_csv.exit_code == 0
-    assert res_csv.stdout.splitlines()[0] == "name,type,default_model,max_concurrency,enabled,user_data_dir"
+    assert (
+        res_csv.stdout.splitlines()[0]
+        == "name,type,default_model,max_concurrency,enabled,browser_binary,identity,halted,imported,user_data_dir"
+    )
 
     # Add, show, use, dry-run remove, remove
     res_add = runner.invoke(app, ["profile", "add", "work", "--type", "paid", "--default", "--json"])
@@ -68,12 +71,12 @@ def test_profile_crud_and_csv_header(monkeypatch, tmp_path):
 def test_completions_show_bash():
     res = runner.invoke(app, ["completions", "show", "bash"])
     assert res.exit_code == 0
-    assert "_GEMBRIDGE_COMPLETE" in res.stdout
+    assert "_GEMDELEGATE_COMPLETE" in res.stdout
 
 
 def test_ask_command_and_spec_aliases(monkeypatch, tmp_path):
-    from gembridge import cli as cli_mod
-    from gembridge.runner import AskResult
+    from gemdelegate import cli as cli_mod
+    from gemdelegate.runner import AskResult
 
     captured: dict[str, object] = {}
 
@@ -90,7 +93,7 @@ def test_ask_command_and_spec_aliases(monkeypatch, tmp_path):
             completed_at="2026-12-10T00:00:00Z",
         )
 
-    monkeypatch.setenv("GEMBRIDGE_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(tmp_path / "cfg"))
     monkeypatch.setattr(cli_mod, "execute_ask", _fake_ask)
     prompt_file = tmp_path / "p.txt"
     prompt_file.write_text("hi", encoding="utf-8")
@@ -103,8 +106,8 @@ def test_ask_command_and_spec_aliases(monkeypatch, tmp_path):
             str(prompt_file),
             "--repo-path",
             str(tmp_path),
-            "--profile-type",
-            "paid",
+            "--profile",
+            "work",
             "--json",
         ],
     )
@@ -113,18 +116,14 @@ def test_ask_command_and_spec_aliases(monkeypatch, tmp_path):
     assert payload["response"] == "hello world"
     assert captured["prompt_file"] == prompt_file
     assert captured["repo_path"] == tmp_path
-    assert captured["profile_type"] == "paid"
-
-    res_tier = runner.invoke(app, ["ask", "hello", "--tier", "free", "-o", "json"])
-    assert res_tier.exit_code == 0
-    assert captured["profile_type"] == "free"
+    assert captured["profile_name"] == "work"
 
 
 def test_status_and_doctor_commands(monkeypatch, tmp_path):
-    from gembridge import cli as cli_mod
-    from gembridge.runner import StatusResult
+    from gemdelegate import cli as cli_mod
+    from gemdelegate.runner import StatusResult
 
-    monkeypatch.setenv("GEMBRIDGE_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(tmp_path / "cfg"))
     seen: dict[str, object] = {}
 
     def _fake_status(cfg, **kwargs):
@@ -141,10 +140,10 @@ def test_status_and_doctor_commands(monkeypatch, tmp_path):
         )
 
     monkeypatch.setattr(cli_mod, "execute_status", _fake_status)
-    res_status = runner.invoke(app, ["status", "--tier", "paid", "-o", "json"])
+    res_status = runner.invoke(app, ["status", "--profile", "work", "-o", "json"])
     assert res_status.exit_code == 0
     assert json.loads(res_status.stdout)["profile"] == "work"
-    assert seen["profile_type"] == "paid"
+    assert seen["profile_name"] == "work"
 
     monkeypatch.setattr(
         cli_mod,
@@ -157,8 +156,8 @@ def test_status_and_doctor_commands(monkeypatch, tmp_path):
 
 
 def test_profile_add_spec_aliases(monkeypatch, tmp_path):
-    monkeypatch.setenv("GEMBRIDGE_CONFIG_DIR", str(tmp_path / "cfg"))
-    monkeypatch.setenv("GEMBRIDGE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("GEMDELEGATE_DATA_DIR", str(tmp_path / "data"))
     res = runner.invoke(
         app,
         [
@@ -177,3 +176,191 @@ def test_profile_add_spec_aliases(monkeypatch, tmp_path):
     data = json.loads(res.stdout)
     assert data["name"] == "aliasprof"
     assert data["default"] is True
+
+
+def test_import_brave_removed_and_profile_list_flags_legacy_imported(monkeypatch, tmp_path):
+    from gemdelegate.config import add_profile
+    from gemdelegate.safety import write_identity_marker
+
+    monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("GEMDELEGATE_DATA_DIR", str(tmp_path / "data"))
+
+    res_removed = runner.invoke(app, ["profile", "import-brave", "--list"])
+    assert res_removed.exit_code != 0
+
+    _, fresh_dir = add_profile("fresh", "paid")
+    write_identity_marker(fresh_dir, "side@example.com", created_via="login")
+    add_profile("legacy-brave", "paid", browser_binary="/usr/bin/brave-browser")
+
+    res_list = runner.invoke(app, ["profile", "list", "--json"])
+    assert res_list.exit_code == 0
+    rows = {row["name"]: row for row in json.loads(res_list.stdout)}
+    assert rows["fresh"]["imported"] is False
+    assert rows["fresh"]["identity"] == "side@example.com"
+    assert rows["legacy-brave"]["imported"] is True
+    assert rows["legacy-brave"]["browser_binary"] == "/usr/bin/brave-browser"
+
+
+def test_ask_headed_headless_flag_and_browser_commands(monkeypatch, tmp_path):
+    import os
+
+    from gemdelegate import cli as cli_mod
+    from gemdelegate import cli_browser as cli_browser_mod
+    from gemdelegate.config import add_profile
+    from gemdelegate.locking import BrowserMetadata, write_browser_metadata
+    from gemdelegate.runner import AskResult
+
+    monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("GEMDELEGATE_DATA_DIR", str(tmp_path / "data"))
+
+    # Test --headed / --headless / omitted on ask
+    seen_headed: list[bool | None] = []
+
+    def _fake_ask(cfg, **kwargs):
+        seen_headed.append(kwargs.get("headed"))
+        return AskResult(
+            response="ok",
+            model=None,
+            profile="work",
+            profile_type="paid",
+            chat_url="https://gemini.google.com/app/1",
+            repo_path=None,
+            elapsed_ms=1,
+            completed_at="2026-12-11T00:00:00Z",
+        )
+
+    monkeypatch.setattr(cli_mod, "execute_ask", _fake_ask)
+    assert runner.invoke(app, ["ask", "hi"]).exit_code == 0
+    assert runner.invoke(app, ["ask", "--headed", "hi"]).exit_code == 0
+    assert runner.invoke(app, ["ask", "--headless", "hi"]).exit_code == 0
+    assert seen_headed == [None, True, False]
+
+    # Test browser status & browser stop
+    _, pdir = add_profile("work", "paid", set_default=True)
+    add_profile("other", "free")
+    write_browser_metadata(
+        pdir,
+        BrowserMetadata(
+            pid=os.getpid(),
+            ws_url="ws://127.0.0.1:9222/devtools/browser/abc",
+            proxy_url="socks5://127.0.0.1:20170",
+            timezone="America/New_York",
+            headed=True,
+        ),
+    )
+
+    monkeypatch.setattr(cli_browser_mod, "is_cdp_endpoint_alive", lambda ws: True)
+    res_status = runner.invoke(app, ["browser", "status", "--json"])
+    assert res_status.exit_code == 0
+    st_rows = {r["profile"]: r for r in json.loads(res_status.stdout)}
+    assert st_rows["work"]["running"] is True
+    assert st_rows["work"]["headed"] is True
+    assert st_rows["work"]["cdp_alive"] is True
+    assert st_rows["other"]["running"] is False
+
+    res_status_one = runner.invoke(app, ["browser", "status", "--profile", "work", "--json"])
+    assert res_status_one.exit_code == 0
+    assert len(json.loads(res_status_one.stdout)) == 1
+
+    stopped_dirs: list[object] = []
+    monkeypatch.setattr(cli_browser_mod, "close_profile_browser", lambda d: stopped_dirs.append(d))
+    res_stop = runner.invoke(app, ["browser", "stop", "--profile", "work", "--json"])
+    assert res_stop.exit_code == 0
+    stop_data = json.loads(res_stop.stdout)
+    assert stop_data == [{"profile": "work", "stopped": True}]
+    assert stopped_dirs == [pdir]
+
+    res_stop_all = runner.invoke(app, ["browser", "stop", "--all", "--json"])
+    assert res_stop_all.exit_code == 0
+    assert len(json.loads(res_stop_all.stdout)) == 2
+
+
+def test_ask_allow_dom_fallback_and_mcp_stdio_command(monkeypatch, tmp_path):
+    from gemdelegate import cli as cli_mod
+    from gemdelegate.runner import AskResult
+
+    monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(tmp_path / "cfg"))
+    seen_fallback: list[bool] = []
+
+    def _fake_ask(cfg, **kwargs):
+        seen_fallback.append(bool(kwargs.get("allow_dom_fallback")))
+        return AskResult(
+            response="ok",
+            model=None,
+            profile="work",
+            profile_type="paid",
+            chat_url="https://gemini.google.com/app/1",
+            repo_path=None,
+            elapsed_ms=1,
+            completed_at="2026-12-11T00:00:00Z",
+        )
+
+    monkeypatch.setattr(cli_mod, "execute_ask", _fake_ask)
+    assert runner.invoke(app, ["ask", "hi"]).exit_code == 0
+    assert runner.invoke(app, ["ask", "--allow-dom-fallback", "hi"]).exit_code == 0
+    assert seen_fallback == [False, True]
+
+    res_mcp = runner.invoke(
+        app,
+        ["mcp-stdio"],
+        input=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}) + "\n",
+    )
+    assert res_mcp.exit_code == 0
+    assert json.loads(res_mcp.stdout.strip()) == {"jsonrpc": "2.0", "id": 1, "result": {}}
+
+
+def test_cli_help_budgets():
+    """Root, group, and leaf --help outputs stay within AGENTS.md budgets."""
+    root_res = runner.invoke(app, ["--help"])
+    assert root_res.exit_code == 0
+    assert len(root_res.stdout.splitlines()) <= 120
+    assert len(root_res.stdout) <= 12_000
+
+    groups = [["profile"], ["browser"], ["task"], ["completions"]]
+    for grp in groups:
+        res = runner.invoke(app, [*grp, "--help"])
+        assert res.exit_code == 0
+        assert len(res.stdout.splitlines()) <= 80, f"{grp} exceeded 80 lines"
+        assert len(res.stdout) <= 6_500, f"{grp} exceeded 6500 chars"
+
+    leaves = [
+        ["ask"],
+        ["login"],
+        ["status"],
+        ["inspect-dom"],
+        ["doctor"],
+        ["schema"],
+        ["mcp-stdio"],
+        ["setup"],
+        ["profile", "list"],
+        ["profile", "show"],
+        ["profile", "add"],
+        ["profile", "use"],
+        ["profile", "rotate"],
+        ["profile", "resume"],
+        ["profile", "remove"],
+        ["browser", "status"],
+        ["browser", "stop"],
+        ["task", "status"],
+        ["task", "cancel"],
+        ["completions", "show"],
+    ]
+    for leaf in leaves:
+        res = runner.invoke(app, [*leaf, "--help"])
+        assert res.exit_code == 0
+        assert len(res.stdout.splitlines()) <= 55, f"{leaf} exceeded 55 lines"
+        assert len(res.stdout) <= 4_500, f"{leaf} exceeded 4500 chars"
+
+
+def test_inspect_dom_help_contract():
+    """inspect-dom help reflects non-read-only safety and flag-scoped local writes."""
+    res_help = runner.invoke(app, ["inspect-dom", "--help"])
+    assert res_help.exit_code == 0
+    assert "mutates-local" in res_help.stdout
+    assert "only with --dump-dom or --write-config" in res_help.stdout
+
+    res_json = runner.invoke(app, ["inspect-dom", "--help-json"])
+    assert res_json.exit_code == 0
+    meta = json.loads(res_json.stdout)
+    assert meta["safety"] == ["mutates-local"]
+    assert "read-only" not in meta["safety"]

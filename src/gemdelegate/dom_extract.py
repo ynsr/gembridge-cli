@@ -1,0 +1,384 @@
+"""dom_extract.py: stdlib HTML-to-Markdown conversion and response DOM helpers."""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import re
+from html.parser import HTMLParser
+from typing import Any
+
+_IGNORED_TAGS = frozenset({"button", "svg", "mat-icon", "script", "style"})
+_LANG_RE = re.compile(r"\b(?:language|lang)-([A-Za-z0-9_+-]+)\b")
+_WS_RE = re.compile(r"\s+")
+_BACKTICK_RUN_RE = re.compile(r"`+")
+_FENCE_OPEN_RE = re.compile(r"^(`{3,})")
+
+
+class _HtmlToMarkdownParser(HTMLParser):
+    """Minimal stdlib HTMLParser converting Gemini response HTML to Markdown."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._out: list[str] = []
+        self._ignore_depth = 0
+        self._in_pre = False
+        self._pre_lang = ""
+        self._pre_buf: list[str] = []
+        self._in_inline_code = False
+        self._inline_code_buf: list[str] = []
+        self._list_stack: list[list[Any]] = []
+        self._link_stack: list[tuple[str, list[str]]] = []
+        self._blockquote_buffers: list[list[str]] = []
+
+    def _target(self) -> list[str]:
+        if self._link_stack:
+            return self._link_stack[-1][1]
+        if self._blockquote_buffers:
+            return self._blockquote_buffers[-1]
+        return self._out
+
+    def _emit(self, text: str) -> None:
+        if text:
+            self._target().append(text)
+
+    def _ends_with_ws(self) -> bool:
+        buf = self._target()
+        if not buf:
+            return True
+        last = buf[-1]
+        return not last or last[-1].isspace()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag = tag.lower()
+        if self._ignore_depth > 0:
+            if tag in _IGNORED_TAGS:
+                self._ignore_depth += 1
+            return
+        if tag in _IGNORED_TAGS:
+            self._ignore_depth = 1
+            return
+
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+
+        if tag == "pre":
+            self._in_pre = True
+            self._pre_lang = ""
+            self._pre_buf = []
+            return
+
+        if tag == "code":
+            if self._in_pre:
+                cls = attr_map.get("class", "")
+                m = _LANG_RE.search(cls)
+                if m and not self._pre_lang:
+                    self._pre_lang = m.group(1)
+            else:
+                self._in_inline_code = True
+                self._inline_code_buf = []
+            return
+
+        if self._in_pre:
+            if tag == "br":
+                self._pre_buf.append("\n")
+            return
+
+        if tag in {"h1", "h2", "h3", "h4", "h5", "h6"}:
+            level = int(tag[1])
+            self._emit(f"\n\n{'#' * level} ")
+        elif tag == "p":
+            if not self._list_stack:
+                self._emit("\n\n")
+        elif tag == "br":
+            self._emit("\n")
+        elif tag in {"strong", "b"}:
+            self._emit("**")
+        elif tag in {"em", "i"}:
+            self._emit("*")
+        elif tag == "ul":
+            if not self._list_stack:
+                self._emit("\n\n")
+            self._list_stack.append(["ul", 0])
+        elif tag == "ol":
+            if not self._list_stack:
+                self._emit("\n\n")
+            self._list_stack.append(["ol", 0])
+        elif tag == "li":
+            indent = "  " * max(len(self._list_stack) - 1, 0)
+            if self._list_stack and self._list_stack[-1][0] == "ol":
+                self._list_stack[-1][1] += 1
+                prefix = f"{indent}{self._list_stack[-1][1]}. "
+            else:
+                prefix = f"{indent}- "
+            self._emit(f"\n{prefix}")
+        elif tag == "blockquote":
+            self._blockquote_buffers.append([])
+        elif tag == "a":
+            self._link_stack.append((attr_map.get("href", "").strip(), []))
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        if self._ignore_depth > 0:
+            if tag in _IGNORED_TAGS:
+                self._ignore_depth -= 1
+            return
+
+        if tag == "pre" and self._in_pre:
+            code_text = "".join(self._pre_buf).strip("\r\n")
+            max_run = max((len(m.group(0)) for m in _BACKTICK_RUN_RE.finditer(code_text)), default=0)
+            fence_ticks = "`" * max(3, max_run + 1)
+            fence = (
+                f"{fence_ticks}{self._pre_lang}\n{code_text}\n{fence_ticks}"
+                if code_text
+                else f"{fence_ticks}{self._pre_lang}\n{fence_ticks}"
+            )
+            self._in_pre = False
+            self._pre_lang = ""
+            self._pre_buf = []
+            self._emit(f"\n\n{fence}\n\n")
+            return
+
+        if tag == "code":
+            if not self._in_pre and self._in_inline_code:
+                code_text = _WS_RE.sub(" ", "".join(self._inline_code_buf)).strip()
+                self._in_inline_code = False
+                self._inline_code_buf = []
+                if code_text:
+                    max_run = max((len(m.group(0)) for m in _BACKTICK_RUN_RE.finditer(code_text)), default=0)
+                    if max_run > 0:
+                        ticks = "`" * (max_run + 1)
+                        self._emit(f"{ticks} {code_text} {ticks}")
+                    else:
+                        self._emit(f"`{code_text}`")
+            return
+
+        if self._in_pre:
+            return
+
+        if tag in {"h1", "h2", "h3", "h4", "h5", "h6", "p"}:
+            if not self._list_stack or tag != "p":
+                self._emit("\n\n")
+        elif tag in {"strong", "b"}:
+            self._emit("**")
+        elif tag in {"em", "i"}:
+            self._emit("*")
+        elif tag in {"ul", "ol"}:
+            if self._list_stack:
+                self._list_stack.pop()
+            if not self._list_stack:
+                self._emit("\n\n")
+        elif tag == "blockquote" and self._blockquote_buffers:
+            inner = _normalize_markdown("".join(self._blockquote_buffers.pop()))
+            if inner:
+                quoted = "\n".join(f"> {line}" if line else ">" for line in inner.splitlines())
+                self._emit(f"\n\n{quoted}\n\n")
+        elif tag == "a" and self._link_stack:
+            href, parts = self._link_stack.pop()
+            label = "".join(parts).strip()
+            if href and label:
+                self._emit(f"[{label}]({href})")
+            elif label:
+                self._emit(label)
+
+    def handle_data(self, data: str) -> None:
+        if self._ignore_depth > 0:
+            return
+        if self._in_pre:
+            self._pre_buf.append(data)
+            return
+        if self._in_inline_code:
+            self._inline_code_buf.append(data)
+            return
+        collapsed = _WS_RE.sub(" ", data)
+        if collapsed == " " and self._ends_with_ws():
+            return
+        if collapsed.startswith(" ") and self._ends_with_ws():
+            collapsed = collapsed[1:]
+        self._emit(collapsed)
+
+    def result(self) -> str:
+        return _normalize_markdown("".join(self._out))
+
+
+def _normalize_markdown(text: str) -> str:
+    """Clean trailing spaces and collapse excess blank lines outside fenced blocks."""
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    out: list[str] = []
+    fence_len = 0
+    blank_run = 0
+    for line in lines:
+        stripped = line.strip()
+        if fence_len == 0:
+            m = _FENCE_OPEN_RE.match(stripped)
+            if m:
+                fence_len = len(m.group(1))
+                blank_run = 0
+                out.append(line.rstrip())
+                continue
+        else:
+            if len(stripped) >= fence_len and set(stripped) == {"`"}:
+                fence_len = 0
+                blank_run = 0
+                out.append(line.rstrip())
+                continue
+            out.append(line)
+            continue
+        cleaned = line.rstrip()
+        if not cleaned:
+            blank_run += 1
+            if blank_run <= 1:
+                out.append("")
+        else:
+            blank_run = 0
+            out.append(cleaned)
+    return "\n".join(out).strip()
+
+
+def html_to_markdown(html: str) -> str:
+    """Convert Gemini response HTML to clean Markdown using stdlib html.parser."""
+    if not html or not html.strip():
+        return ""
+    parser = _HtmlToMarkdownParser()
+    parser.feed(html)
+    parser.close()
+    return parser.result()
+
+
+def response_fingerprint(text: str) -> str:
+    """Return deterministic SHA-256 fingerprint of whitespace-normalized text."""
+    normalized = " ".join(text.split())
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+async def extract_response_markdown(element: Any) -> str:
+    """Extract Markdown from a Playwright locator via inner_html(), falling back to inner_text()."""
+    if hasattr(element, "inner_html"):
+        with contextlib.suppress(Exception):
+            raw_html = await element.inner_html()
+            if isinstance(raw_html, str) and raw_html.strip():
+                md = html_to_markdown(raw_html)
+                if md:
+                    return md
+    with contextlib.suppress(Exception):
+        raw_text = await element.inner_text()
+        if isinstance(raw_text, str):
+            return raw_text
+    return ""
+
+
+async def snapshot_responses(page: Any, response_selectors: tuple[str, ...]) -> tuple[int, str]:
+    """Snapshot response count and fingerprint of the latest existing response before sending."""
+    before_count = 0
+    last_text = ""
+    for sel in response_selectors:
+        loc = page.locator(sel)
+        cnt = await loc.count()
+        if cnt > before_count:
+            before_count = cnt
+            last_text = await extract_response_markdown(loc.nth(cnt - 1))
+    return before_count, response_fingerprint(last_text)
+
+
+async def read_new_response(page: Any, response_selectors: tuple[str, ...], before_count: int) -> str | None:
+    """Read Markdown from a newly appended response container (strictly requiring cnt > before_count)."""
+    for sel in response_selectors:
+        loc = page.locator(sel)
+        cnt = await loc.count()
+        if cnt > before_count:
+            return await extract_response_markdown(loc.nth(cnt - 1))
+    return None
+
+
+async def _get_attr_fast(el: Any, attr: str, timeout_ms: int = 250) -> str | None:
+    try:
+        val = await el.get_attribute(attr, timeout=timeout_ms)
+    except TypeError:
+        val = await el.get_attribute(attr)
+    except Exception:
+        return None
+    return val if isinstance(val, str) else None
+
+
+async def is_mode_toggle_active(el: Any) -> bool:
+    """Return True if a Gemini mode toggle button reports an active/selected ARIA or CSS state."""
+    for attr in ("aria-pressed", "aria-selected", "aria-checked", "data-selected"):
+        val = await _get_attr_fast(el, attr)
+        if val is not None:
+            norm = val.strip().lower()
+            if norm == "true":
+                return True
+            if norm == "false":
+                return False
+    cls = await _get_attr_fast(el, "class")
+    if cls is not None:
+        tokens = {t.strip().lower() for t in cls.split() if t.strip()}
+        if tokens & {"selected", "active", "is-active", "is-selected", "mdc-tab--active"}:
+            return True
+    return False
+
+
+async def ensure_task_mode(
+    page: Any,
+    selectors: tuple[str, ...],
+    *,
+    first_visible: Any,
+    required: bool = True,
+    verify_timeout_s: float = 2.0,
+    verify_poll_s: float = 0.1,
+    pace_after_click_s: float = 0.0,
+    sleep_fn: Any = None,
+) -> bool:
+    """Ensure Gemini Web is in Task mode (not Chat mode) before sending a prompt; fail closed when required."""
+    import asyncio
+    import time
+
+    from .errors import GemdelegateError
+
+    _sleep = sleep_fn if sleep_fn is not None else asyncio.sleep
+    btn = await first_visible(page, selectors, timeout_ms=15000 if required else 1000)
+    if btn is None:
+        if required:
+            raise GemdelegateError(
+                "GATE_MISMATCH",
+                "could not locate Gemini Task mode toggle",
+                "verify Task mode is available on this account or override selectors.task_mode_button in config.toml",
+            )
+        return False
+    if await is_mode_toggle_active(btn):
+        return True
+    if hasattr(btn, "wait_for"):
+        with contextlib.suppress(Exception):
+            await btn.wait_for(state="visible", timeout=3000)
+    try:
+        try:
+            await btn.click(timeout=2000)
+        except TypeError:
+            await btn.click()
+    except Exception as exc:
+        if required:
+            raise GemdelegateError(
+                "GATE_MISMATCH",
+                f"failed to click Gemini Task mode toggle: {exc}",
+                "verify Task mode in the headed window or override selectors.task_mode_button in config.toml",
+            ) from exc
+        return False
+    if pace_after_click_s > 0:
+        await _sleep(pace_after_click_s)
+    refresh_ms = max(400, len(selectors) * 80)
+    deadline = time.monotonic() + max(verify_timeout_s, 0.0)
+    while True:
+        if await is_mode_toggle_active(btn):
+            return True
+        refreshed = await first_visible(page, selectors, timeout_ms=refresh_ms)
+        if refreshed is not None and await is_mode_toggle_active(refreshed):
+            return True
+        if time.monotonic() >= deadline:
+            break
+        await asyncio.sleep(verify_poll_s)
+    if required:
+        raise GemdelegateError(
+            "GATE_MISMATCH",
+            "Gemini Task mode toggle did not activate after click",
+            "verify Task mode in the headed window or override selectors.task_mode_button in config.toml",
+        )
+    return False

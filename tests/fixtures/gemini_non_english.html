@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <title>Gemini</title>
+</head>
+<body>
+  <header>
+    <a href="https://accounts.google.com/SignOutOptions?hl=de"
+       aria-label="Google-Konto: Side User (side@example.com)">
+      <span>S</span>
+    </a>
+  </header>
+  <main>
+    <model-response>
+      <message-content class="model-response-text">
+        <p>Hallo Welt!</p>
+      </message-content>
+    </model-response>
+  </main>
+  <footer>
+    <rich-textarea>
+      <div contenteditable="true" role="textbox" aria-label="Prompt eingeben"></div>
+    </rich-textarea>
+    <button aria-label="Nachricht senden" data-test-id="send-button">Senden</button>
+  </footer>
+</body>
+</html>
