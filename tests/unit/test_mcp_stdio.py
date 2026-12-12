@@ -142,3 +142,63 @@ def test_run_stdio_server_stdout_purity_and_parse_error():
     assert first == {"jsonrpc": "2.0", "id": 1, "result": {}}
     assert second["error"]["code"] == -32700
     assert "parse error" in stderr.getvalue()
+
+
+def test_tools_call_rejects_falsy_non_dict_params():
+    for bad_params in ([], "", 0, False):
+        resp = handle_jsonrpc_message({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": bad_params})
+        assert resp is not None
+        assert resp["error"]["code"] == -32602
+
+
+def test_dispatch_tool_call_handles_oserror_and_timeout(monkeypatch):
+    from filelock import Timeout
+
+    def _raise_oserror(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr("gemdelegate.mcp_stdio.claim_task", _raise_oserror)
+    res_os = handle_jsonrpc_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {"name": "get_pending_task", "arguments": {"task_id": "t-1234"}},
+        }
+    )
+    assert res_os is not None
+    assert res_os["result"]["isError"] is True
+    assert "disk full" in res_os["result"]["content"][0]["text"]
+
+    def _raise_timeout(*args, **kwargs):
+        raise Timeout("t.lock")
+
+    monkeypatch.setattr("gemdelegate.mcp_stdio.report_task_done", _raise_timeout)
+    res_to = handle_jsonrpc_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "report_task_done",
+                "arguments": {"task_id": "t-1234", "outcome": "completed", "summary": "ok"},
+            },
+        }
+    )
+    assert res_to is not None
+    assert res_to["result"]["isError"] is True
+
+
+def test_run_stdio_server_catches_internal_error(monkeypatch):
+    def _boom(*args, **kwargs):
+        raise RuntimeError("unexpected")
+
+    monkeypatch.setattr("gemdelegate.mcp_stdio.handle_jsonrpc_message", _boom)
+    stdin = io.StringIO(json.dumps({"jsonrpc": "2.0", "id": 42, "method": "ping"}) + "\n")
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    run_stdio_server(stdin=stdin, stdout=stdout, stderr=stderr)
+    out = json.loads(stdout.getvalue().strip())
+    assert out["id"] == 42
+    assert out["error"]["code"] == -32603
+    assert "unexpected" in stderr.getvalue()

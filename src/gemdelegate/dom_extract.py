@@ -144,8 +144,10 @@ class _HtmlToMarkdownParser(HTMLParser):
                 self._in_inline_code = False
                 self._inline_code_buf = []
                 if code_text:
-                    if "`" in code_text:
-                        self._emit(f"`` {code_text} ``")
+                    max_run = max((len(m.group(0)) for m in _BACKTICK_RUN_RE.finditer(code_text)), default=0)
+                    if max_run > 0:
+                        ticks = "`" * (max_run + 1)
+                        self._emit(f"{ticks} {code_text} {ticks}")
                     else:
                         self._emit(f"`{code_text}`")
             return

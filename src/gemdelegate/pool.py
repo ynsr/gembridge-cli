@@ -60,4 +60,9 @@ def resolve_and_acquire_profile(
     assert_profile_not_halted(pdir, name)
     wait = float(cfg.limits.lock_wait_s) if wait_s is None else wait_s
     lease = acquire_slot(pdir, profile.max_concurrency, wait_s=wait)
+    try:
+        assert_profile_not_halted(pdir, name)
+    except BaseException:
+        lease.release()
+        raise
     return AcquiredProfile(name=name, profile=profile, profile_dir=pdir, lease=lease)

@@ -196,3 +196,19 @@ def test_expected_country_normalization_and_browser_config_defaults(monkeypatch,
     assert default_cfg.pacing.daily_cap == 50
     assert default_cfg.pacing.model_cooldown_s == 0.0
     assert default_cfg.pacing.wait_for_delay is True
+
+
+def test_resolve_profile_dir_rejects_profiles_root_itself(monkeypatch, tmp_path):
+    monkeypatch.setenv("GEMDELEGATE_DATA_DIR", str(tmp_path / "data"))
+    profiles_root = tmp_path / "data" / "profiles"
+    prof = ProfileConfig(type="free", user_data_dir=str(profiles_root))
+    with pytest.raises(GemdelegateError) as exc_info:
+        resolve_profile_dir("work", prof)
+    assert exc_info.value.code == "CONFIG_ERROR"
+
+
+def test_save_config_sets_0600_permissions(monkeypatch, tmp_path):
+    cfg_dir = tmp_path / "cfg"
+    monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(cfg_dir))
+    saved = save_config(Config())
+    assert (saved.stat().st_mode & 0o777) == 0o600

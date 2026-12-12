@@ -68,6 +68,7 @@ def enforce_pacing(
     *,
     now: float | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
+    reserve: bool = False,
 ) -> PacingDecision:
     """Enforce deterministic daily cap, min_delay_s, and per-model cooldown (zero jitter)."""
     ts = time.time() if now is None else float(now)
@@ -100,15 +101,27 @@ def enforce_pacing(
         wait_s = max(0.0, min_delay_rem, model_cooldown_rem)
         day_count = state.day_count
 
-    if wait_s > 0:
-        if cfg.wait_for_delay:
-            sleep_fn(wait_s)
-        else:
+        if wait_s > 0 and not cfg.wait_for_delay:
             raise GemdelegateError(
                 "RATE_LIMITED",
                 f"profile {profile_name!r} pacing delay active ({wait_s:.2f}s remaining)",
                 "wait for the pacing delay or set [pacing].wait_for_delay = true",
             )
+
+        if reserve:
+            reserved_ts = ts + wait_s
+            reserved_day = _utc_day(reserved_ts)
+            if reserved_day != state.day_utc:
+                state.day_utc = reserved_day
+                state.day_count = 0
+            state.last_prompt_ts = reserved_ts
+            state.day_count += 1
+            state.model_last_ts[mkey] = reserved_ts
+            _write_state(state_path, state)
+            day_count = state.day_count
+
+    if wait_s > 0:
+        sleep_fn(wait_s)
 
     return PacingDecision(waited_s=wait_s, day_count=day_count, daily_cap=cfg.daily_cap)
 

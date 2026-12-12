@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import shutil
+import tempfile
 import tomllib
 from pathlib import Path
 from typing import Literal
@@ -318,7 +320,7 @@ def _validate_profile_dir_path(resolved: Path) -> Path:
                 "profiles must live under the gemdelegate data directory",
             )
     allowed_root = (data_dir() / "profiles").resolve()
-    if resolved != allowed_root and allowed_root not in resolved.parents:
+    if allowed_root not in resolved.parents:
         raise GemdelegateError(
             "CONFIG_ERROR",
             f"profile user_data_dir {resolved} must be inside {allowed_root}",
@@ -363,7 +365,18 @@ def save_config(cfg: Config, path: Path | None = None) -> Path:
     target = path or config_path()
     target.parent.mkdir(parents=True, exist_ok=True)
     payload = cfg.model_dump(exclude_none=True)
-    target.write_text(tomli_w.dumps(payload), encoding="utf-8")
+    content = tomli_w.dumps(payload)
+    fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        raise
     return target
 
 

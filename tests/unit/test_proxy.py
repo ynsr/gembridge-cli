@@ -108,3 +108,16 @@ def test_closed_port_raises_proxy_unreachable():
         verify_proxy_running(f"socks5://127.0.0.1:{closed_port}", timeout_s=0.5)
     assert exc_info.value.code == "PROXY_UNREACHABLE"
     assert exc_info.value.exit_code == 3
+
+
+def test_redact_proxy_url_handles_invalid_port_with_credentials():
+    from gemdelegate.proxy import redact_proxy_url
+
+    redacted = redact_proxy_url("socks5://alice:secret@127.0.0.1:99999")
+    assert "secret" not in redacted
+    assert redacted == "socks5://***@127.0.0.1:99999"
+
+    with pytest.raises(GemdelegateError) as exc_info:
+        parse_proxy_url("socks5://alice:secret@127.0.0.1:99999")
+    assert exc_info.value.code == "CONFIG_ERROR"
+    assert "secret" not in exc_info.value.message

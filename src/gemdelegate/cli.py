@@ -268,7 +268,7 @@ def login_cmd(
         if existing is not None:
             email = existing.expected_email
         elif not os.environ.get("GEMDELEGATE_NO_INPUT") and sys.stdin.isatty():
-            email = typer.prompt(f"Expected Google side-account email for profile '{name}'").strip()
+            email = typer.prompt(f"Expected Google side-account email for profile '{name}'", err=True).strip()
         else:
             raise GemdelegateError(
                 "INVALID_INPUT",
@@ -453,9 +453,11 @@ def completions_show(
     shell: Annotated[Shell, typer.Argument(help="Shell type (bash|zsh|fish)")],
 ) -> None:
     """Print shell completion script for bash, zsh, or fish."""
+    invoked = Path(sys.argv[0]).name if sys.argv else ""
+    prog_name = invoked if invoked in {"gmd", "gemdelegate"} else "gemdelegate"
     script = typer.completion.get_completion_script(
-        prog_name="gemdelegate",
-        complete_var="_GEMDELEGATE_COMPLETE",
+        prog_name=prog_name,
+        complete_var=f"_{prog_name.upper()}_COMPLETE",
         shell=shell.value,
     )
     print(script)

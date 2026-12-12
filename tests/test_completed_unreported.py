@@ -83,7 +83,6 @@ def test_runner_completed_unreported_populates_reply_excerpt_and_nudge_args(
     monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.setattr("gemdelegate.runner.verify_proxy_running", lambda *a, **kw: None)
     monkeypatch.setattr("gemdelegate.runner.enforce_pacing", lambda *a, **kw: None)
-    monkeypatch.setattr("gemdelegate.runner.record_prompt_sent", lambda *a, **kw: None)
 
     cfg = _make_cfg(tmp_path, nudge_enabled=True, nudge_wait_s=12.0)
     backend = FakeBackend(chunks=["Final answer without calling report_task_done."])

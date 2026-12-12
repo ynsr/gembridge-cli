@@ -7,6 +7,7 @@ import datetime
 import os
 import re
 import secrets
+import tempfile
 import time
 from pathlib import Path
 from typing import Literal
@@ -79,11 +80,19 @@ def _task_paths(task_id: str) -> tuple[Path, Path]:
 
 
 def _write_record(path: Path, record: TaskRecord) -> None:
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(record.model_dump_json(indent=2) + "\n", encoding="utf-8")
-    with contextlib.suppress(OSError):
-        os.chmod(tmp, 0o600)
-    tmp.replace(path)
+    content = record.model_dump_json(indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        with contextlib.suppress(OSError):
+            os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        raise
 
 
 def _read_record(path: Path) -> TaskRecord | None:

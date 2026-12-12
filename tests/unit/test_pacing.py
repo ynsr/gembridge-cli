@@ -119,3 +119,25 @@ def test_zero_daily_cap_and_zero_delay_disable_limits(tmp_path, monkeypatch):
     assert dec.waited_s == 0.0
     assert dec.day_count == 5
     assert dec.daily_cap == 0
+
+
+def test_enforce_pacing_reserve_is_atomic_for_cap_and_delay(tmp_path, monkeypatch):
+    monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
+    cfg = PacingConfig(min_delay_s=5.0, daily_cap=2, model_cooldown_s=0.0, wait_for_delay=True)
+
+    t0 = _ts(2026, 12, 11, 10, 0, 0)
+    slept: list[float] = []
+
+    d1 = enforce_pacing("work", "pro", cfg, now=t0, sleep_fn=slept.append, reserve=True)
+    assert d1.waited_s == 0.0
+    assert d1.day_count == 1
+
+    # Concurrent caller at t0 + 1s sees reserved slot and waits 4s, advancing day_count to 2
+    d2 = enforce_pacing("work", "pro", cfg, now=t0 + 1.0, sleep_fn=slept.append, reserve=True)
+    assert d2.waited_s == pytest.approx(4.0)
+    assert d2.day_count == 2
+
+    # 3rd caller hits daily_cap immediately
+    with pytest.raises(GemdelegateError) as exc_info:
+        enforce_pacing("work", "pro", cfg, now=t0 + 2.0, sleep_fn=slept.append, reserve=True)
+    assert exc_info.value.code == "RATE_LIMITED"

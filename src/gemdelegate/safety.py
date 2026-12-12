@@ -263,7 +263,12 @@ def find_recent_halt_warning(
             halted_dt = datetime.fromisoformat(state.halted_at)
         except ValueError:
             continue
-        age_s = (current - halted_dt).total_seconds()
+        if halted_dt.tzinfo is None:
+            halted_dt = halted_dt.replace(tzinfo=UTC)
+        try:
+            age_s = (current - halted_dt).total_seconds()
+        except TypeError:
+            continue
         if 0 <= age_s <= window_s:
             return (
                 f"profile {name!r} hit {state.code} {int(age_s)}s ago "

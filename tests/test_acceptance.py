@@ -72,7 +72,6 @@ def _make_cfg(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Config:
     monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.setattr("gemdelegate.runner.verify_proxy_running", lambda *a, **kw: None)
     monkeypatch.setattr("gemdelegate.runner.enforce_pacing", lambda *a, **kw: None)
-    monkeypatch.setattr("gemdelegate.runner.record_prompt_sent", lambda *a, **kw: None)
     cfg = Config(
         default_profile="work",
         profiles={"work": ProfileConfig(type="paid", default_model="Pro")},

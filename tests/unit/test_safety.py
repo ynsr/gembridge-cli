@@ -261,3 +261,24 @@ def test_backend_language_independent_stop_conditions_and_identity(tmp_path: Pat
     )
     assert asyncio.run(be._verify_page_identity(page_id, pdir)) == "side@example.com"
     _ = SimpleNamespace  # keep import used if needed
+
+
+def test_find_recent_halt_warning_handles_naive_iso_timestamp(tmp_path: Path) -> None:
+    pdir = tmp_path / "profiles" / "side-a"
+    state = write_halt_state(pdir, profile="side-a", code="RATE_LIMITED", reason="HTTP 429")
+    # Rewrite halted_at as naive ISO timestamp
+    halted_file = pdir / ".halted.json"
+    data = json.loads(halted_file.read_text(encoding="utf-8"))
+    naive_now = datetime.now(UTC).replace(tzinfo=None)
+    data["halted_at"] = naive_now.isoformat()
+    halted_file.write_text(json.dumps(data), encoding="utf-8")
+    _ = state
+
+    warn = find_recent_halt_warning(
+        {"side-a": pdir, "side-b": tmp_path / "profiles" / "side-b"},
+        target_profile="side-b",
+        window_s=900,
+        now=datetime.now(UTC),
+    )
+    assert warn is not None
+    assert "RATE_LIMITED" in warn

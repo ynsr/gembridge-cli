@@ -51,12 +51,9 @@ def redact_proxy_url(url: str) -> str:
     parsed = urlparse(url)
     if parsed.username is None and parsed.password is None:
         return url
-    host = parsed.hostname or ""
-    if ":" in host and not host.startswith("["):
-        host = f"[{host}]"
-    port = f":{parsed.port}" if parsed.port is not None else ""
+    hostport = parsed.netloc.rsplit("@", 1)[-1]
     path = parsed.path or ""
-    return f"{parsed.scheme}://***@{host}{port}{path}"
+    return f"{parsed.scheme}://***@{hostport}{path}"
 
 
 def parse_proxy_url(url: str) -> ParsedProxy:

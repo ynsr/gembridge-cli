@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import os
 import stat
+import tempfile
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -183,9 +184,19 @@ def read_browser_metadata(profile_dir: Path) -> BrowserMetadata | None:
 def write_browser_metadata(profile_dir: Path, meta: BrowserMetadata) -> None:
     path = _browser_meta_path(profile_dir)
     sanitized = meta.model_copy(update={"proxy_url": redact_proxy_url(meta.proxy_url)})
-    path.write_text(sanitized.model_dump_json(), encoding="utf-8")
-    with contextlib.suppress(OSError):
-        os.chmod(path, 0o600)
+    content = sanitized.model_dump_json()
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        with contextlib.suppress(OSError):
+            os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        raise
 
 
 def clear_browser_metadata(profile_dir: Path) -> None:

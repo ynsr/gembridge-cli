@@ -21,7 +21,7 @@ def _read_prompt_text(
     no_input: bool,
     stdin: TextIO,
 ) -> str:
-    if prompt_arg is not None and prompt_arg != "-" and prompt_file is not None:
+    if prompt_arg is not None and prompt_file is not None:
         raise GemdelegateError(
             "INVALID_INPUT",
             "cannot pass both positional PROMPT and --prompt-file",
@@ -30,7 +30,7 @@ def _read_prompt_text(
     if prompt_file is not None:
         try:
             return prompt_file.read_text(encoding="utf-8").strip()
-        except OSError as exc:
+        except (OSError, UnicodeDecodeError) as exc:
             raise GemdelegateError(
                 "INVALID_INPUT",
                 f"cannot read prompt file {prompt_file}: {exc}",

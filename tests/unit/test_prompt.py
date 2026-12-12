@@ -78,6 +78,18 @@ def test_prepare_prompt_rejects_both_arg_and_file(tmp_path):
         prepare_prompt("inline", prompt_file=pfile, cwd=tmp_path)
     assert exc_info.value.code == "INVALID_INPUT"
 
+    with pytest.raises(GemdelegateError) as exc_info2:
+        prepare_prompt("-", prompt_file=pfile, cwd=tmp_path)
+    assert exc_info2.value.code == "INVALID_INPUT"
+
+
+def test_prepare_prompt_rejects_non_utf8_prompt_file(tmp_path):
+    pfile = tmp_path / "bad.bin"
+    pfile.write_bytes(b"\xff\xfe\xfd")
+    with pytest.raises(GemdelegateError) as exc_info:
+        prepare_prompt(None, prompt_file=pfile, cwd=tmp_path)
+    assert exc_info.value.code == "INVALID_INPUT"
+
 
 def test_prepare_prompt_rejects_missing_prompt_file(tmp_path):
     missing = tmp_path / "does_not_exist.txt"

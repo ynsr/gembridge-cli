@@ -7,6 +7,8 @@ import sys
 from collections.abc import Callable
 from typing import Any, TextIO, cast
 
+from filelock import Timeout
+
 from . import __version__
 from .task_queue import TaskOutcome, claim_task, report_task_done
 
@@ -81,7 +83,7 @@ def _dispatch_tool_call(
             return _tool_result("missing required string argument: task_id", is_error=True)
         try:
             rec = claim_task(task_id.strip(), now=now)
-        except ValueError as exc:
+        except (ValueError, OSError, Timeout) as exc:
             return _tool_result(str(exc), is_error=True)
         return _tool_result(
             {
@@ -125,7 +127,7 @@ def _dispatch_tool_call(
                 commands_run=commands_run,
                 now=now,
             )
-        except ValueError as exc:
+        except (ValueError, OSError, Timeout) as exc:
             return _tool_result(str(exc), is_error=True)
         return _tool_result(
             {
@@ -151,7 +153,7 @@ def handle_jsonrpc_message(
     has_id = "id" in msg
     req_id = msg.get("id")
     method = msg.get("method")
-    params = msg.get("params") or {}
+    params = {} if msg.get("params") is None else msg["params"]
 
     if not isinstance(method, str):
         return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32600, "message": "Invalid Request"}}
@@ -218,7 +220,19 @@ def run_stdio_server(
                 "error": {"code": -32700, "message": "Parse error"},
             }
         else:
-            resp = handle_jsonrpc_message(msg, now_fn=now_fn)
+            try:
+                resp = handle_jsonrpc_message(msg, now_fn=now_fn)
+            except Exception as exc:
+                err.write(f"mcp-stdio internal error: {exc}\n")
+                err.flush()
+                if isinstance(msg, dict) and "id" in msg:
+                    resp = {
+                        "jsonrpc": "2.0",
+                        "id": msg.get("id"),
+                        "error": {"code": -32603, "message": f"Internal error: {exc}"},
+                    }
+                else:
+                    resp = None
         if resp is not None:
             out.write(json.dumps(resp, ensure_ascii=False) + "\n")
             out.flush()

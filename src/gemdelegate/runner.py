@@ -22,7 +22,7 @@ from .config import ApprovalMode, Config, ProfileConfig, TaskDelivery, TypingMod
 from .errors import GemdelegateError
 from .locking import active_slot_count
 from .model_match import DEFAULT_FALLBACK_MODEL, DEFAULT_FREE_MODEL, excerpt_text
-from .pacing import enforce_pacing, record_prompt_sent
+from .pacing import enforce_pacing
 from .pool import AcquiredProfile, resolve_and_acquire_profile, resolve_profile_for_status
 from .prompt import prepare_prompt
 from .proxy import redact_proxy_url, resolve_proxy_url, verify_proxy_running
@@ -165,8 +165,9 @@ def _run_turn(
                 include_mention=include_mention,
             )
         if ctx.cfg.mcp.nudge_enabled and not ctx.no_nudge:
+            mention = ctx.cfg.mcp.app_mention.strip() or "@Gembridge"
             nudge_prompt = (
-                f"Please call {ctx.cfg.mcp.app_mention} gmd__report_task_done for task_id '{task.task_id}' "
+                f"Please call {mention} gmd__report_task_done for task_id '{task.task_id}' "
                 "now with your outcome and summary."
             )
             nudge_wait_s = ctx.cfg.mcp.nudge_wait_s
@@ -182,8 +183,7 @@ def _run_turn(
 
         on_poll_cb = _poll_task
 
-    enforce_pacing(ctx.acquired.name, ctx.model, ctx.cfg.pacing)
-    record_prompt_sent(ctx.acquired.name, ctx.model)
+    enforce_pacing(ctx.acquired.name, ctx.model, ctx.cfg.pacing, reserve=True)
     try:
         ans = asyncio.run(
             ctx.be.ask(

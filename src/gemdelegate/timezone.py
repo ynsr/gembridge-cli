@@ -103,7 +103,10 @@ def _query_geoip(
                     return tz, ip, country
                 errors.append(f"{url}: missing timezone field")
             except Exception as exc:
-                errors.append(f"{url}: {exc}")
+                msg = str(exc)
+                if proxy_url:
+                    msg = msg.replace(proxy_url, redact_proxy_url(proxy_url))
+                errors.append(f"{url}: {msg}")
     raise GemdelegateError(
         "TIMEZONE_CHECK_FAILED",
         f"could not determine proxy IP timezone ({'; '.join(errors)})",

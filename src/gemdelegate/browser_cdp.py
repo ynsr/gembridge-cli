@@ -221,20 +221,22 @@ def spawn_cdp_browser(
     args.append(f"--user-data-dir={profile_dir}")
     env = {**os.environ, "TZ": timezone}
 
-    stderr_tmp = tempfile.TemporaryFile()
+    stderr_log = profile_dir / "browser-stderr.log"
+    stderr_fd = os.open(stderr_log, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
+    stderr_fh = os.fdopen(stderr_fd, "w+b")
     try:
         proc = subprocess.Popen(
             [exe, *args],
             env=env,
             stdout=subprocess.DEVNULL,
-            stderr=stderr_tmp,
+            stderr=stderr_fh,
             start_new_session=True,
         )
         ws_url = ""
         deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline:
             if proc.poll() is not None:
-                detail = _tail_stderr(stderr_tmp)
+                detail = _tail_stderr(stderr_fh)
                 msg = f"Chromium exited immediately with code {proc.returncode}"
                 if detail:
                     msg = f"{msg}: {detail}"
@@ -253,7 +255,7 @@ def spawn_cdp_browser(
                             break
             time.sleep(0.1)
     finally:
-        stderr_tmp.close()
+        stderr_fh.close()
     if not ws_url:
         stop_browser_process(proc.pid)
         raise GemdelegateError(
@@ -317,8 +319,8 @@ def _pid_owns_profile_dir(pid: int, profile_dir: Path) -> bool:
     except OSError:
         return False
     args = raw.decode("utf-8", errors="replace").split("\x00")
-    targets = {str(profile_dir), str(profile_dir.resolve())}
-    return any(any(t in arg for t in targets) for arg in args)
+    targets = {str(profile_dir).rstrip("/"), str(profile_dir.resolve()).rstrip("/")}
+    return any(arg.rstrip("/") == f"--user-data-dir={t}" for arg in args for t in targets)
 
 
 def singleton_lock_pid(profile_dir: Path) -> int | None:

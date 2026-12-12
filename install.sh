@@ -22,17 +22,20 @@ echo "zsh: add  fpath=(\"$HOME/.local/share/zsh/site-functions\" \$fpath)  BEFOR
 
 # ── Register with cli-hub (best-effort; never fails the install) ─────────────
 if command -v cli-hub &>/dev/null; then
-    VER="$(gmd --version 2>/dev/null | grep -m1 -oE '[0-9]+(\.[0-9]+)+')"
-    for TOOL in "${CMDS[@]}"; do
-        cli-hub register "$TOOL" \
-            --version "$VER" \
-            --description "gemdelegate ($TOOL) — CLI bridge to Gemini Web via CDP/Playwright with proxy, timezone, and profile support." \
-            --group "misc" \
-            --source-path "$REPO_DIR" \
-            --uninstall "uv tool uninstall $PKG" \
-            --reinstall "uv tool install --editable $REPO_DIR" \
-            --yes || true
-    done
+    VER="$(gmd --version 2>/dev/null | grep -m1 -oE '[0-9]+(\.[0-9]+)+' || true)"
+    if [ -n "$VER" ]; then
+        REPO_DIR_Q="$(printf '%q' "$REPO_DIR")"
+        for TOOL in "${CMDS[@]}"; do
+            cli-hub register "$TOOL" \
+                --version "$VER" \
+                --description "gemdelegate ($TOOL) — CLI bridge to Gemini Web via CDP/Playwright with proxy, timezone, and profile support." \
+                --group "misc" \
+                --source-path "$REPO_DIR" \
+                --uninstall "uv tool uninstall $PKG" \
+                --reinstall "uv tool install --editable $REPO_DIR_Q" \
+                --yes || true
+        done
+    fi
 fi
 
 # ── Register gmd mcp-stdio in Antigravity mcp_config.json (best-effort) ──────

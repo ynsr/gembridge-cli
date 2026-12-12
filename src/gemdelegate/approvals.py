@@ -210,10 +210,9 @@ class ApprovalTracker:
             "target_button": decision.target_button,
             "reason": decision.reason,
         }
-        with path.open("a", encoding="utf-8") as fh:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry, sort_keys=True) + "\n")
-        with contextlib.suppress(OSError):
-            os.chmod(path, 0o600)
         return path
 
 

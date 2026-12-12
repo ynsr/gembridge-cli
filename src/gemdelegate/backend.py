@@ -313,19 +313,32 @@ class PlaywrightBackend(GeminiBackend):
                 page._gmd_webrtc_patched = True
         if getattr(page, "_gmd_tz_override", None) != timezone:
             cdp = await ctx.new_cdp_session(page)
-            await cdp.send("Emulation.setTimezoneOverride", {"timezoneId": timezone})
+            try:
+                await cdp.send("Emulation.setTimezoneOverride", {"timezoneId": timezone})
+            finally:
+                with contextlib.suppress(Exception):
+                    await cdp.detach()
             with contextlib.suppress(Exception):
                 page._gmd_tz_override = timezone
         return page, created_new
+
+    @staticmethod
+    def _redact_url(raw_url: str) -> str:
+        parsed = urlparse(raw_url)
+        if parsed.scheme and parsed.netloc:
+            return f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+        return parsed.path or raw_url
 
     async def _check_page_state(self, page: Any, http_statuses: list[tuple[str, int]] | None = None) -> None:
         # 1. Language-independent HTTP response status checks (429 / 403)
         for resp_url, status in list(http_statuses or ()):
             if status == 429:
-                raise GemdelegateError("RATE_LIMITED", f"Gemini returned HTTP 429 ({resp_url})",
+                safe_resp_url = self._redact_url(resp_url)
+                raise GemdelegateError("RATE_LIMITED", f"Gemini returned HTTP 429 ({safe_resp_url})",
                     "wait for rate limit cooldown; do not switch profiles to bypass limits")
             if status == 403 and "gemini.google.com" in resp_url:
-                raise GemdelegateError("VERIFICATION_REQUIRED", f"Gemini returned HTTP 403 ({resp_url})",
+                safe_resp_url = self._redact_url(resp_url)
+                raise GemdelegateError("VERIFICATION_REQUIRED", f"Gemini returned HTTP 403 ({safe_resp_url})",
                     "inspect the profile in a headed browser and run `gmd profile resume <name>`")
 
         # 2. Language-independent URL redirect checks
@@ -333,13 +346,14 @@ class PlaywrightBackend(GeminiBackend):
         parsed = urlparse(url)
         host = (parsed.hostname or "").lower()
         path = (parsed.path or "").lower()
+        safe_url = self._redact_url(url)
         if host == "accounts.google.com" or host.endswith(".accounts.google.com"):
             raise GemdelegateError(
-                "LOGIN_REQUIRED", f"redirected to Google sign-in ({url})", "run `gmd login --profile <name>`"
+                "LOGIN_REQUIRED", f"redirected to Google sign-in ({safe_url})", "run `gmd login --profile <name>`"
             )
         if "/sorry/" in path or path == "/sorry":
             raise GemdelegateError(
-                "VERIFICATION_REQUIRED", f"redirected to Google unusual-traffic/CAPTCHA page ({url})",
+                "VERIFICATION_REQUIRED", f"redirected to Google unusual-traffic/CAPTCHA page ({safe_url})",
                 "resolve manually in a headed browser, then run `gmd profile resume <name>`",
             )
 
