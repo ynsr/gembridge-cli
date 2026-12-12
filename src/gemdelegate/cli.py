@@ -43,6 +43,7 @@ from .output import (
     emit_stream_delta,
     emit_stream_done,
     emit_stream_start,
+    emit_stream_task,
     resolve_output_format,
 )
 from .pool import resolve_profile_for_status
@@ -197,9 +198,13 @@ def ask_cmd(
     fmt = resolve_output_format(output, as_json, stream, sys.stdout.isatty())
     seq = 0
 
-    def _on_start(mdl: str | None, prof: str, pt: str, rp: str | None) -> None:
+    def _on_start(mdl: str | None, prof: str, pt: str, rp: str | None, tid: str | None) -> None:
         if stream:
-            emit_stream_start(model=mdl, profile=prof, profile_type=pt, repo_path=rp, fmt=fmt)
+            emit_stream_start(model=mdl, profile=prof, profile_type=pt, repo_path=rp, fmt=fmt, task_id=tid)
+
+    def _on_task(tid: str, att: int) -> None:
+        if stream:
+            emit_stream_task(task_id=tid, attempt=att, fmt=fmt)
 
     def _on_delta(chunk: str) -> None:
         nonlocal seq
@@ -232,6 +237,7 @@ def ask_cmd(
         acceptance_timeout_s=acceptance_timeout,
         dump_dom=dump_dom,
         on_start=_on_start if stream else None,
+        on_task=_on_task if stream else None,
         on_delta=_on_delta if stream else None,
     )
     if stream:

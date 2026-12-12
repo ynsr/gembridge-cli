@@ -104,6 +104,8 @@ class _TurnContext:
     no_nudge: bool
     repo_path: str | None
     dump_dom: Path | None
+    on_start: Callable[[str | None, str, str, str | None, str | None], None] | None
+    on_task: Callable[[str, int], None] | None
     on_delta: Callable[[str], None] | None
     t0: float
 
@@ -118,6 +120,7 @@ def _run_turn(
     is_continuation: bool = False,
     include_mention: bool = True,
     warn_workspace: bool = False,
+    attempt: int = 0,
 ) -> AskResult:
     """Execute one Gemini turn (MCP task enqueue/poll/nudge or DOM fallback) with halt & partial-stream handling."""
     emitted_any = False
@@ -182,6 +185,17 @@ def _run_turn(
             return None
 
         on_poll_cb = _poll_task
+
+    if attempt == 0 and ctx.on_start is not None:
+        ctx.on_start(
+            ctx.model,
+            ctx.acquired.name,
+            ctx.acquired.profile.type,
+            ctx.repo_path,
+            task.task_id if task is not None else None,
+        )
+    elif attempt > 0 and task is not None and ctx.on_task is not None:
+        ctx.on_task(task.task_id, attempt)
 
     enforce_pacing(ctx.acquired.name, ctx.model, ctx.cfg.pacing, reserve=True)
     try:
@@ -307,7 +321,8 @@ def execute_ask(
     backend: GeminiBackend | None = None,
     geoip_transport: httpx.BaseTransport | None = None,
     hub_transport: httpx.BaseTransport | None = None,
-    on_start: Callable[[str | None, str, str, str | None], None] | None = None,
+    on_start: Callable[[str | None, str, str, str | None, str | None], None] | None = None,
+    on_task: Callable[[str, int], None] | None = None,
     on_delta: Callable[[str], None] | None = None,
 ) -> AskResult:
     t0 = time.monotonic()
@@ -366,8 +381,6 @@ def execute_ask(
         )
         use_headed = cfg.browser.headed_default if headed is None else headed
         model = resolve_model(cli_model, acquired.profile)
-        if on_start is not None:
-            on_start(model, acquired.name, acquired.profile.type, prepared.repo_path)
 
         effective_chat_url = chat_url
         is_continuation = False
@@ -411,6 +424,8 @@ def execute_ask(
             no_nudge=no_nudge,
             repo_path=prepared.repo_path,
             dump_dom=dump_dom,
+            on_start=on_start,
+            on_task=on_task,
             on_delta=on_delta,
             t0=t0,
         )
@@ -463,6 +478,7 @@ def execute_ask(
                 fallback_chat_url=result.chat_url,
                 is_continuation=True,
                 include_mention=False,
+                attempt=attempts,
             )
             if result.status == "completed_unreported":
                 return result._replace(

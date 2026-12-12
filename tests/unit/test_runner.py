@@ -71,14 +71,14 @@ def test_execute_ask_streams_and_promotes_partial_error_to_exit_4(monkeypatch, t
 
         fb_ok = FakeBackend(chunks=["A", "B"])
         deltas: list[str] = []
-        starts: list[tuple[str | None, str, str, str | None]] = []
+        starts: list[tuple[str | None, str, str, str | None, str | None]] = []
         res = execute_ask(
             cfg,
             prompt_arg="hello",
             cwd=tmp_path,
             backend=fb_ok,
             geoip_transport=tz_t,
-            on_start=lambda m, p, pt, rp: starts.append((m, p, pt, rp)),
+            on_start=lambda m, p, pt, rp, tid: starts.append((m, p, pt, rp, tid)),
             on_delta=deltas.append,
         )
         assert deltas == ["A", "B"]
@@ -86,7 +86,7 @@ def test_execute_ask_streams_and_promotes_partial_error_to_exit_4(monkeypatch, t
         assert res.profile == "free-1"
         assert res.profile_type == "free"
         assert res.repo_path == str(tmp_path.resolve())
-        assert starts == [("Hydrogen", "free-1", "free", str(tmp_path.resolve()))]
+        assert starts == [("Hydrogen", "free-1", "free", str(tmp_path.resolve()), None)]
         assert fb_ok.calls[0]["model"] == "Hydrogen"
         assert active_slot_count(pdir, 3) == 0
 
@@ -506,3 +506,70 @@ def test_execute_ask_inline_large_prompt_and_pull_task_override(monkeypatch, tmp
     finally:
         stop.set()
         t.join(timeout=1.0)
+
+
+def test_execute_ask_emits_task_id_in_on_start_and_on_task_for_retries(tmp_path, monkeypatch) -> None:
+    from gemdelegate.acceptance import AcceptanceCommandResult, AcceptanceRunResult
+    from gemdelegate.backend import AskResponse, FakeBackend
+    from gemdelegate.config import Config, ProfileConfig
+    from gemdelegate.runner import execute_ask
+    from gemdelegate.task_queue import report_task_done
+
+    monkeypatch.setenv("GEMDELEGATE_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("GEMDELEGATE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("GEMDELEGATE_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr("gemdelegate.runner.verify_proxy_running", lambda *a, **kw: None)
+
+    cfg = Config(default_profile="work", profiles={"work": ProfileConfig(type="paid", default_model="Neon")})
+    cfg.mcp.enabled = True
+    cfg.pacing.min_delay_s = 0.0
+
+    started: list[tuple[str | None, str, str, str | None, str | None]] = []
+    retry_tasks: list[tuple[str, int]] = []
+    acc_calls = {"n": 0}
+
+    def _fake_acceptance(*args, **kwargs):
+        acc_calls["n"] += 1
+        passed = acc_calls["n"] >= 2
+        return AcceptanceRunResult(
+            passed=passed,
+            results=[
+                AcceptanceCommandResult(
+                    command="pytest",
+                    exit_code=0 if passed else 1,
+                    stdout="",
+                    stderr="" if passed else "failed",
+                    timed_out=False,
+                    duration_s=0.1,
+                )
+            ],
+        )
+
+    monkeypatch.setattr("gemdelegate.runner.run_acceptance_commands", _fake_acceptance)
+
+    class _ReportingBackend(FakeBackend):
+        async def ask(self, **kwargs):
+            tid = kwargs.get("task_id")
+            if tid:
+                report_task_done(tid, outcome="completed", summary="ok")
+            return AskResponse(response="ok", model="Neon", chat_url="https://gemini.google.com/app/c1")
+
+    res = execute_ask(
+        cfg,
+        prompt_arg="do work",
+        backend=_ReportingBackend(),
+        geoip_transport=httpx.MockTransport(
+            lambda r: httpx.Response(200, json={"ip": "1.2.3.4", "timezone": "America/New_York"})
+        ),
+        hub_transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"ok": True})),
+        acceptance=["pytest"],
+        acceptance_retries=1,
+        on_start=lambda m, p, pt, rp, tid: started.append((m, p, pt, rp, tid)),
+        on_task=lambda tid, att: retry_tasks.append((tid, att)),
+    )
+    assert len(started) == 1
+    assert started[0][4] is not None
+    assert len(retry_tasks) == 1
+    assert retry_tasks[0][1] == 1
+    assert retry_tasks[0][0] != started[0][4]
+    assert res.task_id == retry_tasks[0][0]
