@@ -146,12 +146,19 @@ def ask_cmd(
     chat_url: Annotated[str | None, typer.Option("--chat-url", help="Existing Gemini chat URL")] = None,
     continue_session: Annotated[
         bool,
-        typer.Option("--continue", help="Continue the last saved chat session for this profile and repo"),
+        typer.Option(
+            "--continue",
+            help="Continue the last saved chat session (or combine with --chat-url to skip re-sending the MCP app mention)",
+        ),
     ] = False,
     proxy: Annotated[str | None, typer.Option("--proxy", help="Proxy URL override")] = None,
     timezone: Annotated[str | None, typer.Option("--timezone", help="Expected IANA timezone")] = None,
     refresh_timezone: Annotated[bool, typer.Option("--refresh-timezone", help="Bypass GeoIP timezone cache")] = False,
     timeout: Annotated[float | None, typer.Option("--timeout", help="Response timeout in seconds")] = None,
+    task_ttl: Annotated[
+        int | None,
+        typer.Option("--task-ttl", help="Override MCP task TTL in seconds (default: max(config, timeout+60))"),
+    ] = None,
     headed: Annotated[
         bool | None,
         typer.Option("--headed/--headless", help="Run visible (default) or headless browser"),
@@ -227,6 +234,7 @@ def ask_cmd(
         cli_timezone=timezone,
         refresh_timezone=refresh_timezone,
         timeout_s=timeout,
+        task_ttl_s=task_ttl,
         headed=headed,
         allow_dom_fallback=allow_dom_fallback,
         pull_task=pull_task,

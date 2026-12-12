@@ -671,3 +671,35 @@ def test_signal_guard_noop_in_worker_thread() -> None:
     t.start()
     t.join()
     assert errors == []
+
+
+def test_resolve_task_ttl_s_clamps_to_timeout_plus_60_and_honors_override() -> None:
+    from gemdelegate.runner import resolve_task_ttl_s
+
+    assert resolve_task_ttl_s(1800, 300.0) == 1800
+    assert resolve_task_ttl_s(1800, 1800.0) == 1860
+    assert resolve_task_ttl_s(1800, 2100.2) == 2161
+    assert resolve_task_ttl_s(1800, 2100.0, cli_task_ttl_s=900) == 900
+
+
+@pytest.mark.parametrize("bad_timeout", [0.0, -5.0, float("nan")])
+def test_execute_ask_rejects_invalid_timeout(tmp_path, monkeypatch, bad_timeout) -> None:
+    from gemdelegate.config import Config, ProfileConfig
+    from gemdelegate.errors import GemdelegateError
+    from gemdelegate.runner import execute_ask
+
+    cfg = Config(default_profile="work", profiles={"work": ProfileConfig(type="paid")})
+    with pytest.raises(GemdelegateError) as exc:
+        execute_ask(cfg, prompt_arg="hi", timeout_s=bad_timeout)
+    assert exc.value.code == "INVALID_INPUT"
+
+
+def test_execute_ask_rejects_non_positive_task_ttl(tmp_path, monkeypatch) -> None:
+    from gemdelegate.config import Config, ProfileConfig
+    from gemdelegate.errors import GemdelegateError
+    from gemdelegate.runner import execute_ask
+
+    cfg = Config(default_profile="work", profiles={"work": ProfileConfig(type="paid")})
+    with pytest.raises(GemdelegateError) as exc:
+        execute_ask(cfg, prompt_arg="hi", task_ttl_s=0)
+    assert exc.value.code == "INVALID_INPUT"

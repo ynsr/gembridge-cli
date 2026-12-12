@@ -92,6 +92,16 @@ def _utc_iso() -> str:
     return datetime.datetime.now(datetime.UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+def resolve_task_ttl_s(
+    cfg_ttl_s: int,
+    effective_timeout_s: float,
+    cli_task_ttl_s: int | None = None,
+) -> int:
+    if cli_task_ttl_s is not None:
+        return int(cli_task_ttl_s)
+    return max(int(cfg_ttl_s), math.ceil(effective_timeout_s) + 60)
+
+
 @contextlib.contextmanager
 def _signal_guard() -> Iterator[None]:
     if threading.current_thread() is not threading.main_thread() or not hasattr(signal, "SIGTERM"):
@@ -117,6 +127,7 @@ class _TurnContext:
     active_tz: str
     model: str | None
     timeout_s: float | None
+    task_ttl_s: int
     use_headed: bool
     tracker: ApprovalTracker
     use_mcp: bool
@@ -167,7 +178,7 @@ def _run_turn(
             raw_prompt,
             repo_path=repo_p,
             workspace_roots=ctx.cfg.mcp.workspace_roots,
-            ttl_s=ctx.cfg.mcp.task_ttl_s,
+            ttl_s=ctx.task_ttl_s,
             max_prompt_bytes=ctx.cfg.mcp.max_prompt_bytes if is_pull else None,
         )
         if warn_workspace and repo_p is not None and not task.workspace_matched:
@@ -219,6 +230,12 @@ def _run_turn(
 
     try:
         enforce_pacing(ctx.acquired.name, ctx.model, ctx.cfg.pacing, reserve=True)
+    except (KeyboardInterrupt, SignalTerminated):
+        if task is not None:
+            with contextlib.suppress(ValueError, OSError):
+                cancel_task(task.task_id, reason="signal")
+        raise
+    try:
         ans = asyncio.run(
             ctx.be.ask(
                 prompt=prompt_to_send,
@@ -332,6 +349,7 @@ def execute_ask(
     cli_timezone: str | None = None,
     refresh_timezone: bool = False,
     timeout_s: float | None = None,
+    task_ttl_s: int | None = None,
     headed: bool | None = None,
     allow_dom_fallback: bool = False,
     pull_task: bool = False,
@@ -351,11 +369,17 @@ def execute_ask(
     on_delta: Callable[[str], None] | None = None,
 ) -> AskResult:
     t0 = time.monotonic()
-    if continue_session and chat_url:
+    if timeout_s is not None and (math.isnan(timeout_s) or timeout_s <= 0):
         raise GemdelegateError(
             "INVALID_INPUT",
-            "--continue and --chat-url are mutually exclusive",
-            "pass either --continue or --chat-url, not both",
+            "timeout_s must be > 0",
+            "pass a positive number of seconds to --timeout",
+        )
+    if task_ttl_s is not None and task_ttl_s <= 0:
+        raise GemdelegateError(
+            "INVALID_INPUT",
+            "task_ttl_s must be > 0",
+            "pass a positive number of seconds to --task-ttl",
         )
     if acceptance_timeout_s is not None and (math.isnan(acceptance_timeout_s) or acceptance_timeout_s <= 0):
         raise GemdelegateError(
@@ -412,7 +436,11 @@ def execute_ask(
             is_continuation = False
             include_mention = True
 
-            if continue_session:
+            if continue_session and chat_url:
+                effective_chat_url = chat_url
+                is_continuation = True
+                include_mention = False
+            elif continue_session:
                 saved = load_session(acquired.name, prepared.repo_path)
                 if saved is None:
                     raise GemdelegateError(
@@ -425,6 +453,9 @@ def execute_ask(
                 expected_mention = cfg.mcp.app_mention.strip() or "@Gembridge"
                 if saved.mentioned_app and saved.mentioned_app.strip().lower() == expected_mention.lower():
                     include_mention = False
+
+            effective_timeout = timeout_s if timeout_s is not None else float(cfg.limits.timeout_s)
+            effective_ttl = resolve_task_ttl_s(cfg.mcp.task_ttl_s, effective_timeout, task_ttl_s)
 
             effective_typing_mode: TypingMode = "insert" if use_mcp else cfg.limits.typing_mode
             be = backend or PlaywrightBackend(
@@ -443,6 +474,7 @@ def execute_ask(
                 active_tz=tz_res.active_tz,
                 model=model,
                 timeout_s=timeout_s,
+                task_ttl_s=effective_ttl,
                 use_headed=use_headed,
                 tracker=tracker,
                 use_mcp=use_mcp,
