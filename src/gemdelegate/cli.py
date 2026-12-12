@@ -44,6 +44,7 @@ from .errors import (
 from .inspect_runner import execute_inspect
 from .login import run_login
 from .mcp_stdio import run_stdio_server
+from .model_match import discover_models
 from .output import (
     emit_ask_result,
     emit_error,
@@ -272,6 +273,26 @@ def ask_cmd(
         raise typer.Exit(code=EXIT_TASK_BLOCKED)
     if strict_outcome and result.outcome == "failed":
         raise typer.Exit(code=EXIT_TASK_FAILED)
+
+
+@app.command("models")
+def models_cmd(
+    profile: Annotated[
+        str | None,
+        typer.Option("--profile", "-p", help="Profile name to resolve default model for", autocompletion=complete_profiles),
+    ] = None,
+    output: OutputOpt = None,
+    as_json: JsonFlag = False,
+    no_color: NoColor = False,
+) -> None:
+    """List configured and built-in Gemini Web model choices (offline)."""
+    cfg = load_config()
+    payload = discover_models(cfg, profile_name=profile)
+    fmt = (output or ("json" if as_json else "table")).lower()
+    if fmt == "json":
+        print(json.dumps(payload, indent=2))
+    else:
+        emit_records(payload["models"], fmt, columns=["id", "default", "source"], no_color=is_no_color())
 
 
 @app.command("login")
