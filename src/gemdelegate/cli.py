@@ -157,7 +157,10 @@ def ask_cmd(
         bool,
         typer.Option(
             "--continue",
-            help="Continue the last saved chat session (or combine with --chat-url to skip re-sending the MCP app mention)",
+            help=(
+                "Continue the last saved chat session "
+                "(or combine with --chat-url to skip re-sending the MCP app mention)"
+            ),
         ),
     ] = False,
     proxy: Annotated[str | None, typer.Option("--proxy", help="Proxy URL override")] = None,
@@ -279,7 +282,12 @@ def ask_cmd(
 def models_cmd(
     profile: Annotated[
         str | None,
-        typer.Option("--profile", "-p", help="Profile name to resolve default model for", autocompletion=complete_profiles),
+        typer.Option(
+            "--profile",
+            "-p",
+            help="Profile name to resolve default model for",
+            autocompletion=complete_profiles,
+        ),
     ] = None,
     output: OutputOpt = None,
     as_json: JsonFlag = False,
